@@ -10,9 +10,19 @@ from pages.settings.ai_providers.base_provider import BaseProviderSettingsPage
 class CaptionMakerSettingsPage(BaseProviderSettingsPage):
     """Settings page for Caption Maker AI provider"""
     
-    # Use manual input instead of dropdown
-    USE_MANUAL_INPUT = True
-    DEFAULT_MODEL = "whisper-1"
+    # Use dynamic dropdown with Load button (like Highlight Finder),
+    # pre-seeded with common Whisper models so custom API providers are supported.
+    FIXED_MODELS = None
+    USE_MANUAL_INPUT = False
+    DEFAULT_MODEL = "whisper-large-v3-turbo"
+    SUGGESTED_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-1"]
+    # Per-provider model presets
+    PROVIDER_MODEL_PRESETS = {
+        "groq": ["whisper-large-v3-turbo", "whisper-large-v3"],
+        "openai": ["whisper-1"],
+        "ytclip": ["whisper-1"],
+        "custom": ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-1"],
+    }
     
     def __init__(self, parent, config, on_save_callback, on_back_callback):
         super().__init__(

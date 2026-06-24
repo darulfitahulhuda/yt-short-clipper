@@ -36,6 +36,7 @@ from pages.processing_page import ProcessingPage
 from pages.clipping_page import ClippingPage
 from pages.contact_page import ContactPage
 from pages.highlight_selection_page import HighlightSelectionPage
+from pages.manual_clip_page import ManualClipPage
 from pages.session_browser_page import SessionBrowserPage
 
 # Fix for PyInstaller windowed mode (console=False)
@@ -80,7 +81,8 @@ class YTShortClipperApp(ctk.CTk):
         
         self.title("YT Short Clipper")
         self.geometry("780x620")
-        self.resizable(False, False)
+        self.minsize(640, 520)
+        self.resizable(True, True)
         
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -96,9 +98,11 @@ class YTShortClipperApp(ctk.CTk):
         self.create_processing_page()
         self.create_clipping_page()
         self.create_highlight_selection_page()
+        self.create_manual_clip_page()
         self.create_session_browser_page()
         self.create_results_page()
         self.create_browse_page()
+        self.create_advanced_tools_page()
         self.create_settings_page()
         self.create_api_status_page()
         self.create_lib_status_page()
@@ -334,6 +338,12 @@ class YTShortClipperApp(ctk.CTk):
             fg_color="gray", hover_color="gray", corner_radius=8)
         self.start_btn.pack(fill="x", pady=(0, 5))
         
+        # Manual Clip button (define time ranges manually, no AI highlight detection)
+        manual_link = ctk.CTkLabel(bottom_section, text="✂️ Manual Clip (set your own time range)",
+            font=ctk.CTkFont(size=10), text_color=("#27ae60", "#2ecc71"), cursor="hand2")
+        manual_link.pack(pady=(2, 0))
+        manual_link.bind("<Button-1>", lambda e: self.open_manual_clip_mode())
+        
         sessions_link = ctk.CTkLabel(bottom_section, text="📋 Browse Sessions", 
             font=ctk.CTkFont(size=10), text_color=("#3B8ED0", "#1F6AA5"), cursor="hand2")
         sessions_link.pack()
@@ -529,7 +539,8 @@ class YTShortClipperApp(ctk.CTk):
             self.cancel_processing,
             lambda: self.show_page("home"),
             self.open_output,
-            lambda: self.show_page("session_browser")
+            lambda: self.show_page("session_browser"),
+            self.show_seo_metadata
         )
     
     def create_highlight_selection_page(self):
@@ -538,6 +549,14 @@ class YTShortClipperApp(ctk.CTk):
             self.container,
             lambda: self.show_page("home"),  # Back to home
             self.process_selected_highlights  # Process callback
+        )
+    
+    def create_manual_clip_page(self):
+        """Create manual clip page as embedded frame"""
+        self.pages["manual_clip"] = ManualClipPage(
+            self.container,
+            lambda: self.show_page("home"),  # Back to home
+            self.start_manual_clipping  # Process callback
         )
     
     def create_session_browser_page(self):
@@ -603,6 +622,16 @@ class YTShortClipperApp(ctk.CTk):
             self.get_youtube_client
         )
     
+    def create_advanced_tools_page(self):
+        """Create the Advanced Tools hub page (High-Impact features)."""
+        from pages.advanced_tools_page import AdvancedToolsPage
+        self.pages["advanced_tools"] = AdvancedToolsPage(
+            self.container,
+            self,
+            lambda: self.show_page("home"),
+        )
+
+    
     def create_contact_page(self):
         """Create contact page as embedded frame"""
         self.pages["contact"] = ContactPage(
@@ -612,9 +641,13 @@ class YTShortClipperApp(ctk.CTk):
         )
     
     def load_config(self):
-        api_key = self.config.get("api_key", "")
-        base_url = self.config.get("base_url", "https://api.openai.com/v1")
-        model = self.config.get("model", "")
+        # Prefer the active multi-provider config (highlight_finder);
+        # fall back to legacy top-level api_key for backward compatibility.
+        ai_providers = self.config.get("ai_providers", {})
+        hf_config = ai_providers.get("highlight_finder", {})
+        api_key = hf_config.get("api_key", "") or self.config.get("api_key", "")
+        base_url = hf_config.get("base_url", "") or self.config.get("base_url", "https://api.openai.com/v1")
+        model = hf_config.get("model", "") or self.config.get("model", "")
         
         if api_key:
             try:
@@ -1136,6 +1169,25 @@ class YTShortClipperApp(ctk.CTk):
                         args=(url, num_clips, output_dir, model, subtitle_lang), 
                         daemon=True).start()
     
+    def _apply_advanced_tools(self, core):
+        """Push advanced-tools config (viral ranking, caption template, etc.) onto a core instance."""
+        tools = self.config.get("advanced_tools", {})
+        viral = tools.get("viral_ranking", {})
+        try:
+            core._viral_prefer_high = bool(viral.get("prefer_high_score", True))
+            core._viral_ideal_duration = float(viral.get("ideal_duration", 90.0))
+        except Exception:
+            pass
+        # Caption template (Content-Quality Feature #8)
+        ct = tools.get("caption_template", {})
+        try:
+            core.caption_template_name = ct.get("name", "capcut")
+            cs = ct.get("chunk_size")
+            core.caption_chunk_size = int(cs) if cs else None
+        except Exception:
+            pass
+        return core
+    
     def run_processing(self, url, num_clips, output_dir, model, add_captions, add_hook, subtitle_lang="id"):
         try:
             from clipper_core import AutoClipperCore
@@ -1193,6 +1245,8 @@ class YTShortClipperApp(ctk.CTk):
             gpu_settings = self.config.get("gpu_acceleration", {})
             if gpu_settings.get("enabled", False):
                 core.enable_gpu_acceleration(True)
+            
+            self._apply_advanced_tools(core)
             
             core.process(url, num_clips, add_captions=add_captions, add_hook=add_hook)
             if not self.cancelled:
@@ -1307,6 +1361,8 @@ class YTShortClipperApp(ctk.CTk):
                 token_callback=lambda a, b, c, d: self.after(0, lambda: self.update_tokens(a, b, c, d)),
                 cancel_check=lambda: self.cancelled
             )
+            
+            self._apply_advanced_tools(core)
             
             try:
                 # Call find_highlights_only (returns session data - subtitle only, no video)
@@ -1467,6 +1523,130 @@ class YTShortClipperApp(ctk.CTk):
         self.pages["results"].show_results()
         self.show_page("results")
     
+    def open_manual_clip_mode(self):
+        """Open the manual clip page, pre-filling the URL from the home page."""
+        url = self.url_var.get().strip()
+        if not extract_video_id(url):
+            messagebox.showerror("Invalid URL", "Please enter a valid YouTube URL first.")
+            return
+        self.pages["manual_clip"].set_url(url)
+        self.show_page("manual_clip")
+    
+    def start_manual_clipping(self, url: str, clips: list, add_captions: bool = False, add_hook: bool = False):
+        """Start manual clipping: create session, then reuse the clipping pipeline."""
+        if not extract_video_id(url):
+            messagebox.showerror("Error", "Enter a valid YouTube URL!")
+            return
+        
+        # Store enhancement options
+        self.add_captions = add_captions
+        self.add_hook = add_hook
+        
+        # Reset UI for clipping
+        self.processing = True
+        self.cancelled = False
+        
+        self.pages["clipping"].reset_ui()
+        self.show_page("clipping")
+        
+        threading.Thread(
+            target=self.run_manual_clipping,
+            args=(url, clips, add_captions, add_hook),
+            daemon=True
+        ).start()
+    
+    def run_manual_clipping(self, url: str, clips: list, add_captions: bool = False, add_hook: bool = False):
+        """Background worker: create a manual session, then process the user-defined clips."""
+        try:
+            from clipper_core import AutoClipperCore
+            
+            self.total_clips = len(clips)
+            self.current_clip = 0
+            
+            def log_with_debug(msg):
+                debug_log(msg)
+                self.after(0, lambda: self.update_clipping_status(msg))
+            
+            ai_providers = self.config.get("ai_providers", {})
+            highlight_finder = ai_providers.get("highlight_finder", {})
+            system_prompt = highlight_finder.get("system_message") or self.config.get("system_prompt", None)
+            
+            temperature = self.config.get("temperature", 1.0)
+            tts_model = self.config.get("tts_model", "tts-1")
+            watermark_settings = self.config.get("watermark", {"enabled": False})
+            credit_watermark_settings = self.config.get("credit_watermark", {"enabled": False})
+            hook_style_settings = self.config.get("hook_style", {})
+            face_tracking_mode = self.config.get("face_tracking_mode", "opencv")
+            mediapipe_settings = self.config.get("mediapipe_settings", {
+                "lip_activity_threshold": 0.15,
+                "switch_threshold": 0.3,
+                "min_shot_duration": 90,
+                "center_weight": 0.3
+            })
+            
+            output_dir = self.config.get("output_dir", str(OUTPUT_DIR))
+            model = self.config.get("model", "gpt-4.1")
+            
+            core = AutoClipperCore(
+                client=self.client,
+                ffmpeg_path=get_ffmpeg_path(),
+                ytdlp_path=get_ytdlp_path(),
+                output_dir=output_dir,
+                model=model,
+                tts_model=tts_model,
+                temperature=temperature,
+                system_prompt=system_prompt,
+                watermark_settings=watermark_settings,
+                credit_watermark_settings=credit_watermark_settings,
+                hook_style_settings=hook_style_settings,
+                face_tracking_mode=face_tracking_mode,
+                mediapipe_settings=mediapipe_settings,
+                ai_providers=self.config.get("ai_providers"),
+                subtitle_language="id",
+                log_callback=log_with_debug,
+                progress_callback=lambda s, p: self.after(0, lambda: self.update_clipping_progress(s, p)),
+                token_callback=lambda a, b, c, d: None,
+                cancel_check=lambda: self.cancelled
+            )
+            
+            # Enable GPU acceleration if configured
+            gpu_settings = self.config.get("gpu_acceleration", {})
+            if gpu_settings.get("enabled", False):
+                core.enable_gpu_acceleration(True)
+            
+            self._apply_advanced_tools(core)
+            
+            # Step 1: Create manual session (fetches video info only)
+            session_data = core.create_manual_session(url)
+            if self.cancelled or not session_data:
+                self.after(0, self.on_clipping_cancelled)
+                return
+            
+            # Store session data so downstream code (browse/results) can use it
+            self.session_data = session_data
+            
+            # Step 2: Process the user-defined clips via the existing pipeline
+            core.process_selected_highlights(
+                url,
+                clips,
+                session_data["session_dir"],
+                add_captions=add_captions,
+                add_hook=add_hook
+            )
+            
+            if not self.cancelled:
+                self.after(0, self.on_clipping_complete)
+                
+        except Exception as e:
+            error_msg = str(e)
+            debug_log(f"ERROR (manual clipping): {error_msg}")
+            log_error(f"Manual clipping failed for URL: {url}", e)
+            
+            if self.cancelled or "cancel" in error_msg.lower():
+                self.after(0, self.on_clipping_cancelled)
+            else:
+                self.after(0, lambda: self.on_clipping_error(error_msg))
+    
     def process_selected_highlights(self, selected_highlights: list, add_captions: bool = False, add_hook: bool = False):
         """NEW: Phase 2 - Process only selected highlights"""
         if not self.session_data:
@@ -1572,6 +1752,8 @@ class YTShortClipperApp(ctk.CTk):
             gpu_settings = self.config.get("gpu_acceleration", {})
             if gpu_settings.get("enabled", False):
                 core.enable_gpu_acceleration(True)
+            
+            self._apply_advanced_tools(core)
             
             # Process selected highlights
             # New flow: download sections per clip using URL
@@ -1703,6 +1885,52 @@ class YTShortClipperApp(ctk.CTk):
         """Called when clipping completes successfully"""
         self.processing = False
         self.pages["clipping"].on_complete()
+    
+    def show_seo_metadata(self):
+        """Open SEO metadata dialog for clips in the current session"""
+        if not self.session_data:
+            messagebox.showerror("Error", "No session data available")
+            return
+        
+        session_dir = Path(self.session_data.get("session_dir", ""))
+        clips_dir = session_dir / "clips"
+        
+        if not clips_dir.exists():
+            messagebox.showerror("Error", "No clips found in session")
+            return
+        
+        # Collect clip info from session clips folder
+        clips = []
+        clip_folders = sorted([d for d in clips_dir.iterdir() if d.is_dir()])
+        for folder in clip_folders:
+            data_file = folder / "data.json"
+            master_file = folder / "master.mp4"
+            if data_file.exists() and master_file.exists():
+                try:
+                    with open(data_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    clips.append({
+                        "folder": folder,
+                        "video": master_file,
+                        "title": data.get("title", "Untitled"),
+                        "hook_text": data.get("hook_text", data.get("title", "")),
+                    })
+                except:
+                    pass
+        
+        if not clips:
+            messagebox.showerror("Error", "No processed clips found")
+            return
+        
+        # Get YouTube Title Maker client and config
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+        
+        from dialogs.seo_metadata import SEOMetadataDialog
+        SEOMetadataDialog(self, clips, yt_client, model, temperature)
     
     def on_clipping_error(self, error: str):
         """Called when clipping encounters an error"""

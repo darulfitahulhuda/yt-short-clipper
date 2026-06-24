@@ -79,6 +79,29 @@ class ConfigManager:
                         "enabled": False
                     }
                 
+                # Add default credit watermark settings if not exists (enabled by default)
+                if "credit_watermark" not in config:
+                    config["credit_watermark"] = {
+                        "enabled": True,
+                        "position_x": 0.5,
+                        "position_y": 0.95,
+                        "size": 0.03,
+                        "opacity": 0.7
+                    }
+                
+                # Add default advanced-tools settings if not exists
+                if "advanced_tools" not in config:
+                    config["advanced_tools"] = self._get_default_advanced_tools()
+                else:
+                    # Merge to backfill any new sub-keys added in later versions
+                    defaults = self._get_default_advanced_tools()
+                    merged = {**defaults, **config["advanced_tools"]}
+                    for k, v in defaults.items():
+                        merged.setdefault(k, v)
+                        if isinstance(v, dict):
+                            merged[k] = {**v, **merged.get(k, {})}
+                    config["advanced_tools"] = merged
+                
                 return config
         
         # Default config with system prompt
@@ -114,7 +137,15 @@ class ConfigManager:
             },
             "gpu_acceleration": {
                 "enabled": False
-            }
+            },
+            "credit_watermark": {
+                "enabled": True,
+                "position_x": 0.5,
+                "position_y": 0.95,
+                "size": 0.03,
+                "opacity": 0.7
+            },
+            "advanced_tools": self._get_default_advanced_tools()
         }
         self.save_config(config)
         return config
@@ -128,19 +159,74 @@ class ConfigManager:
                 "model": "gpt-4.1"
             },
             "caption_maker": {
-                "base_url": "https://api.openai.com/v1",
+                "base_url": "https://api.groq.com/openai/v1",
                 "api_key": "",
-                "model": "whisper-1"
+                "model": "whisper-large-v3-turbo"
             },
             "hook_maker": {
-                "base_url": "https://api.openai.com/v1",
+                "base_url": "https://api.groq.com/openai/v1",
                 "api_key": "",
-                "model": "tts-1"
+                "model": "canopylabs/orpheus-v1-english",
+                "voice": "tara"
             },
             "youtube_title_maker": {
                 "base_url": "https://api.openai.com/v1",
                 "api_key": "",
                 "model": "gpt-4.1"
+            }
+        }
+    
+    def _get_default_advanced_tools(self):
+        """Get default advanced-tools configuration (High-Impact roadmap features)."""
+        return {
+            "viral_ranking": {
+                "enabled": True,
+                "prefer_high_score": True,
+                "ideal_duration": 90.0
+            },
+            "hashtag_research": {
+                "enabled": True,
+                "max_hashtags": 12,
+                "platform": "youtube"
+            },
+            "broll": {
+                "enabled": False,
+                "emoji_overlay": True,
+                "pexels_api_key": "",
+                "giphy_api_key": "",
+                "max_inserts": 5,
+                "position_y": 0.35
+            },
+            "batch": {
+                "max_videos": 20,
+                "num_clips_per_video": 3
+            },
+            "composition": {
+                "transition": "fade",
+                "transition_duration": 0.5,
+                "include_title_card": False
+            },
+            "caption_template": {
+                "name": "capcut",
+                "chunk_size": 4
+            },
+            "bg_music": {
+                "music_path": "",
+                "volume": 0.15,
+                "ducking": True,
+                "duck_threshold": 0.04,
+                "duck_amount": 0.5
+            },
+            "auto_zoom": {
+                "zoom_factor": 1.15,
+                "zoom_duration": 1.2,
+                "min_gap": 3.0,
+                "max_inserts": 6
+            },
+            "silence_removal": {
+                "min_silence": 0.6,
+                "remove_fillers": True,
+                "padding": 0.08
             }
         }
     

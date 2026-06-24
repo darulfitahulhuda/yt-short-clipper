@@ -136,6 +136,8 @@ class AutoClipperCore:
                 base_url=hm_config.get("base_url", "https://api.openai.com/v1")
             )
             self.tts_model = hm_config.get("model", tts_model)
+            # Configurable voice (OpenAI: nova; Groq Orpheus: tara, etc.)
+            self.tts_voice = hm_config.get("voice", "nova")
         else:
             # Fallback to single client (backward compatibility)
             self.highlight_client = client
@@ -144,6 +146,7 @@ class AutoClipperCore:
             self.model = model
             self.tts_model = tts_model
             self.whisper_model = "whisper-1"
+            self.tts_voice = "nova"
         
         # Keep original client for backward compatibility
         self.client = client
@@ -169,6 +172,10 @@ class AutoClipperCore:
         self.set_progress = progress_callback or (lambda s, p: None)
         self.report_tokens = token_callback or (lambda gi, go, w, t: None)
         self.is_cancelled = cancel_check or (lambda: False)
+        
+        # Caption template (Content-Quality Feature #8) — set via _apply_advanced_tools
+        self.caption_template_name = "capcut"
+        self.caption_chunk_size = None
         
         # GPU acceleration settings
         self.gpu_enabled = False
@@ -253,6 +260,11 @@ class AutoClipperCore:
             'no device available',
             'impossible to convert between',
             'function not implemented',
+            # macOS VideoToolbox failures (hardware encoder reports these
+            # cryptic codes instead of a clear "option" error):
+            'generic error in an external library',
+            'task finished with error code',
+            'terminating thread with return code',
         )
         mentions_failure = any(p in text for p in failure_phrases)
         return mentions_hw and mentions_failure
@@ -276,7 +288,7 @@ class AutoClipperCore:
             '-quality', '-global_quality', '-look_ahead', '-rc_lookahead',
             '-spatial_aq', '-temporal_aq', '-aq-strength', '-tune',
             '-profile:v', '-level', '-b:v', '-maxrate', '-bufsize',
-            '-pix_fmt',
+            '-pix_fmt', '-q:v', '-qscale:v', '-qscale',
         }
 
         new_cmd = []
@@ -2426,6 +2438,22 @@ Transcript:
             self.log(f"   AI returned many segments that were too short (< 58s).")
             self.log(f"   Consider using a better AI model or adjusting the prompt.")
         
+        # High-Impact Feature #2: Viral Scoring & Ranking — sort best-first
+        # and attach a heuristic breakdown so the UI can show a transparent tier.
+        try:
+            from viral_scorer import ViralScorer, annotate_all
+            scorer = ViralScorer(
+                ideal_duration=float(getattr(self, "_viral_ideal_duration", 90.0)),
+                log_callback=self.log,
+            )
+            annotate_all(valid, scorer)
+            valid = scorer.rank_highlights(
+                valid,
+                prefer_high_score=bool(getattr(self, "_viral_prefer_high", True)),
+            )
+        except Exception as rank_err:
+            self.log(f"  ⚠ Viral ranking skipped: {rank_err}")
+        
         return valid[:num_clips]
     
     def process_clip(self, video_path: str, highlight: dict, index: int, total_clips: int = 1, add_captions: bool = True, add_hook: bool = True, pre_cut: bool = False):
@@ -2559,16 +2587,31 @@ Transcript:
             clip_progress("Adding hook...", current_step, 0)
             hooked_file = clip_dir / "temp_hooked.mp4"
             hook_text = highlight.get("hook_text", highlight["title"])
-            hook_duration = self.add_hook_with_progress(str(current_output), hook_text, str(hooked_file),
-                lambda p: clip_progress("Adding hook...", current_step, p))
+            try:
+                hook_duration = self.add_hook_with_progress(str(current_output), hook_text, str(hooked_file),
+                    lambda p: clip_progress("Adding hook...", current_step, p))
+            except Exception as hook_err:
+                # Graceful degradation: skip the hook if TTS fails instead of
+                # aborting the whole clip. Common cause: Hook Maker provider is
+                # configured with a non-TTS model (e.g. a chat model).
+                self.log(f"  ⚠ Hook skipped — TTS failed: {hook_err}")
+                self.log(f"     Continuing without hook. Configure Hook Maker with a TTS-capable model (e.g. OpenAI tts-1).")
+                hook_duration = 0
+                add_hook = False  # fall through to the "skipped hook" path below
             
-            # Verify hooked file was created
-            if not hooked_file.exists():
-                raise Exception(f"Failed to create hooked video: {hooked_file}")
+            if add_hook:
+                # Verify hooked file was created
+                if not hooked_file.exists():
+                    self.log("  ⚠ Hook skipped — hooked video file was not created.")
+                    hook_duration = 0
+                    add_hook = False
+                else:
+                    self.log(f"  ✓ Added hook ({hook_duration:.1f}s)")
+                    current_output = hooked_file
+                    current_step += 1
             
-            self.log(f"  ✓ Added hook ({hook_duration:.1f}s)")
-            current_output = hooked_file
-            current_step += 1
+            if not add_hook:
+                self.log("  ⊘ Skipped hook (TTS unavailable)")
         else:
             self.log("  ⊘ Skipped hook (disabled)")
         
@@ -2577,31 +2620,41 @@ Transcript:
         if add_captions:
             if self.is_cancelled():
                 return
-            clip_progress("Adding captions...", current_step, 0)
-            
-            # Use portrait_file (without hook) as audio source for transcription
-            audio_source = str(portrait_file) if add_hook else None
-            
-            # If watermark enabled, add captions to temp file first
-            if self.watermark_settings.get("enabled"):
-                temp_captioned = clip_dir / "temp_captioned.mp4"
-                self.add_captions_api_with_progress(str(current_output), str(temp_captioned), audio_source, hook_duration,
-                    lambda p: clip_progress("Adding captions...", current_step, p))
-                
-                if not temp_captioned.exists():
-                    raise Exception(f"Failed to create captioned video: {temp_captioned}")
-                
-                current_output = temp_captioned
+            self.log(f"  📝 Caption step ACTIVE — model: {self.whisper_model}, lang: {self.subtitle_language}")
+            self.log(f"     Caption Maker URL: {self.caption_client.base_url}")
+            cm_key = getattr(self.caption_client, "api_key", "") or ""
+            if not cm_key.strip():
+                self.log("  ❌ CAPTIONS SKIPPED: Caption Maker has NO API key configured!")
+                self.log(f"     ⚠ Video will be saved WITHOUT subtitles. Set Caption Maker API key in Settings.")
+                import shutil
+                shutil.copy(str(current_output), str(final_file))
+                current_output = final_file
             else:
-                # No watermark, captions go directly to final
-                self.add_captions_api_with_progress(str(current_output), str(final_file), audio_source, hook_duration,
-                    lambda p: clip_progress("Adding captions...", current_step, p))
+                clip_progress("Adding captions...", current_step, 0)
                 
-                if not final_file.exists():
-                    raise Exception(f"Failed to create final video: {final_file}")
-            
-            self.log("  ✓ Added captions")
-            current_step += 1
+                # Use portrait_file (without hook) as audio source for transcription
+                audio_source = str(portrait_file) if add_hook else None
+                
+                # If watermark enabled, add captions to temp file first
+                if self.watermark_settings.get("enabled"):
+                    temp_captioned = clip_dir / "temp_captioned.mp4"
+                    self.add_captions_api_with_progress(str(current_output), str(temp_captioned), audio_source, hook_duration,
+                        lambda p: clip_progress("Adding captions...", current_step, p))
+                    
+                    if not temp_captioned.exists():
+                        raise Exception(f"Failed to create captioned video: {temp_captioned}")
+                    
+                    current_output = temp_captioned
+                else:
+                    # No watermark, captions go directly to final
+                    self.add_captions_api_with_progress(str(current_output), str(final_file), audio_source, hook_duration,
+                        lambda p: clip_progress("Adding captions...", current_step, p))
+                    
+                    if not final_file.exists():
+                        raise Exception(f"Failed to create final video: {final_file}")
+                
+                self.log("  ✓ Added captions")
+                current_step += 1
         else:
             self.log("  ⊘ Skipped captions (disabled)")
         
@@ -3154,12 +3207,16 @@ Transcript:
         
         # Generate TTS audio
         try:
-            tts_response = self.tts_client.audio.speech.create(
+            tts_kwargs = dict(
                 model=self.tts_model,
-                voice="nova",
+                voice=self.tts_voice,
                 input=hook_text,
                 speed=1.0
             )
+            # Groq Orpheus TTS does not support the speed parameter
+            if "groq.com" in str(self.tts_client.base_url):
+                tts_kwargs.pop("speed", None)
+            tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
             raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
@@ -3487,10 +3544,25 @@ Transcript:
             shutil.copy(input_path, output_path)
     
     def create_ass_subtitle_capcut(self, transcript, output_path: str, time_offset: float = 0):
-        """Create ASS subtitle file with CapCut-style word-by-word highlighting"""
+        """Create ASS subtitle file using the selected caption template.
         
-        # ASS header - CapCut style: white text, yellow highlight, black outline
-        ass_content = """[Script Info]
+        Content-Quality Feature #8: styling is driven by `caption_templates.py`
+        instead of a single hardcoded CapCut style. The template is chosen via
+        `self.caption_template_name` (set from config) and defaults to "capcut"
+        so legacy behaviour is preserved.
+        """
+        try:
+            from caption_templates import (
+                get_template, render_ass_header, build_event_text, get_chunk_size
+            )
+            tpl = get_template(self.caption_template_name)
+            chunk_size = get_chunk_size(tpl, self.caption_chunk_size)
+            ass_content = render_ass_header(tpl)
+        except Exception:
+            # Fallback to original hardcoded style if the module is unavailable
+            tpl = None
+            chunk_size = 4
+            ass_content = """[Script Info]
 Title: Auto-generated captions
 ScriptType: v4.00+
 WrapStyle: 0
@@ -3512,44 +3584,51 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if hasattr(transcript, 'words') and transcript.words:
             words = transcript.words
             
-            # Group words into chunks (3-4 words per line for readability)
-            chunk_size = 4
-            
             for i in range(0, len(words), chunk_size):
                 chunk = words[i:i + chunk_size]
                 if not chunk:
                     continue
                 
-                # For each word in the chunk, create a subtitle event with that word highlighted
-                for j, current_word in enumerate(chunk):
-                    # Add time_offset to account for hook duration
-                    word_start = current_word.start + time_offset
-                    word_end = current_word.end + time_offset
-                    
-                    # Build text with current word highlighted in yellow
-                    text_parts = []
-                    for k, w in enumerate(chunk):
-                        word_text = w.word.strip().upper()
-                        if k == j:
-                            # Highlight current word (yellow: &H00FFFF in BGR)
-                            text_parts.append(f"{{\\c&H00FFFF&}}{word_text}{{\\c&HFFFFFF&}}")
-                        else:
-                            text_parts.append(word_text)
-                    
-                    text = " ".join(text_parts)
-                    
-                    events.append({
-                        'start': self.format_time(word_start),
-                        'end': self.format_time(word_end),
-                        'text': text
-                    })
+                if tpl is not None and tpl.get("per_word_event", True):
+                    # Word-by-word events with active-word highlighting (template-driven)
+                    for j, current_word in enumerate(chunk):
+                        word_start = current_word.start + time_offset
+                        word_end = current_word.end + time_offset
+                        raw_words = [w.word.strip() for w in chunk]
+                        text = build_event_text(tpl, raw_words, j)
+                        events.append({
+                            'start': self.format_time(word_start),
+                            'end': self.format_time(word_end),
+                            'text': text
+                        })
+                else:
+                    # Legacy word-by-word path (hardcoded highlight) when no template
+                    for j, current_word in enumerate(chunk):
+                        word_start = current_word.start + time_offset
+                        word_end = current_word.end + time_offset
+                        text_parts = []
+                        for k, w in enumerate(chunk):
+                            word_text = w.word.strip().upper()
+                            if k == j:
+                                text_parts.append(f"{{\\c&H00FFFF&}}{word_text}{{\\c&HFFFFFF&}}")
+                            else:
+                                text_parts.append(word_text)
+                        events.append({
+                            'start': self.format_time(word_start),
+                            'end': self.format_time(word_end),
+                            'text': " ".join(text_parts)
+                        })
         
         # Fallback: use segment-level timestamps if no word timestamps
         elif hasattr(transcript, 'segments') and transcript.segments:
             for segment in transcript.segments:
                 start = segment.get('start', 0) + time_offset
                 end = segment.get('end', 0) + time_offset
-                text = segment.get('text', '').strip().upper()
+                text = segment.get('text', '').strip()
+                if tpl is not None:
+                    text = build_event_text(tpl, text.split(), -1)
+                else:
+                    text = text.upper()
                 
                 if text:
                     events.append({
@@ -4115,12 +4194,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Generate TTS audio (10% progress)
         progress_callback(0.1)
         try:
-            tts_response = self.tts_client.audio.speech.create(
+            tts_kwargs = dict(
                 model=self.tts_model,
-                voice="nova",
+                voice=self.tts_voice,
                 input=hook_text,
                 speed=1.0
             )
+            # Groq Orpheus TTS does not support the speed parameter
+            if "groq.com" in str(self.tts_client.base_url):
+                tts_kwargs.pop("speed", None)
+            tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
             raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
@@ -4485,7 +4568,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         result = subprocess.run(cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
         
         if result.returncode != 0:
-            self.log(f"  Warning: Audio extraction failed")
+            self.log("  ❌ CAPTIONS FAILED: Could not extract audio from video. Video saved WITHOUT subtitles.")
             import shutil
             shutil.copy(input_path, output_path)
             return
@@ -4495,7 +4578,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         # Check if audio file exists
         if not os.path.exists(audio_file) or os.path.getsize(audio_file) < 1000:
-            self.log(f"  Warning: Audio file too small or missing")
+            self.log("  ❌ CAPTIONS FAILED: Audio file is empty or missing. Video saved WITHOUT subtitles.")
             import shutil
             shutil.copy(input_path, output_path)
             if os.path.exists(audio_file):
@@ -4519,7 +4602,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         try:
             transcript = self._whisper_transcribe_words_api(audio_file)
         except Exception as e:
-            self.log(f"  Warning: Whisper API error: {e}")
+            self.log(f"  ❌ CAPTIONS FAILED: Whisper transcription error: {e}")
+            self.log(f"     Caption Maker provider likely doesn't support Whisper (audio/transcriptions).")
+            self.log(f"     Model: {self.whisper_model}, Base URL: {self.caption_client.base_url}")
+            self.log(f"     ⚠ Video saved WITHOUT subtitles. Configure Caption Maker with a Whisper-compatible provider.")
             import shutil
             shutil.copy(input_path, output_path)
             os.unlink(audio_file)
@@ -4847,6 +4933,127 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         self.log(f"Session data saved to: {session_data_file}")
         
+        return session_data
+    
+    def fetch_video_info_only(self, url: str) -> dict:
+        """Fetch video metadata only (no download, no subtitle).
+        
+        Returns:
+            dict: Video info with keys: title, description, channel
+        """
+        video_info = {}
+        
+        use_module = YTDLP_MODULE_AVAILABLE and self.ytdlp_path == "yt_dlp_module"
+        
+        if use_module:
+            try:
+                from utils.helpers import get_app_dir
+                app_dir = get_app_dir()
+                cookies_locations = [Path("cookies.txt"), app_dir / "cookies.txt"]
+                cookies_path = next((loc for loc in cookies_locations if loc.exists()), None)
+                if not cookies_path:
+                    raise Exception("cookies.txt not found!")
+                
+                deno_path = get_deno_path()
+                if deno_path and Path(deno_path).exists():
+                    deno_dir = str(Path(deno_path).parent)
+                    os.environ["PATH"] = f"{deno_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+                
+                ydl_opts = {
+                    'skip_download': True,
+                    'quiet': True,
+                    'no_warnings': True,
+                    'cookiefile': str(cookies_path),
+                }
+                if deno_path and Path(deno_path).exists():
+                    ydl_opts['js_runtimes'] = {'deno': {'path': deno_path}}
+                    ydl_opts['remote_components'] = ['ejs:github']
+                
+                ffmpeg_path = get_ffmpeg_path()
+                if ffmpeg_path and Path(ffmpeg_path).exists():
+                    ydl_opts['ffmpeg_location'] = str(Path(ffmpeg_path).parent)
+                
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                
+                if info:
+                    video_info = {
+                        "title": info.get("title", ""),
+                        "description": (info.get("description", "") or "")[:2000],
+                        "channel": info.get("channel", ""),
+                    }
+            except Exception as e:
+                self.log(f"  ⚠ Could not fetch video info: {e}")
+        else:
+            try:
+                cmd = [
+                    self.ytdlp_path,
+                    "--skip-download", "--quiet", "--no-warnings",
+                    "-J", url
+                ]
+                cookies_locations = [Path("cookies.txt")]
+                from utils.helpers import get_app_dir
+                cookies_locations.append(get_app_dir() / "cookies.txt")
+                cookies_path = next((loc for loc in cookies_locations if loc.exists()), None)
+                if cookies_path:
+                    cmd += ["--cookies", str(cookies_path)]
+                
+                result = subprocess.run(cmd, capture_output=True, text=True,
+                                        creationflags=SUBPROCESS_FLAGS, timeout=60)
+                if result.returncode == 0 and result.stdout:
+                    info = json.loads(result.stdout)
+                    video_info = {
+                        "title": info.get("title", ""),
+                        "description": (info.get("description", "") or "")[:2000],
+                        "channel": info.get("channel", ""),
+                    }
+            except Exception as e:
+                self.log(f"  ⚠ Could not fetch video info: {e}")
+        
+        return video_info
+    
+    def create_manual_session(self, url: str) -> dict:
+        """Create a manual clip session (no AI highlight detection).
+        
+        Fetches video info only and creates the session directory so that
+        the existing processing pipeline (download sections + process_clip)
+        can be reused with user-supplied time ranges.
+        
+        Returns:
+            dict: session_data with keys: session_dir, url, video_info
+        """
+        from datetime import datetime
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_dir = self.output_dir / "sessions" / timestamp
+        session_dir.mkdir(parents=True, exist_ok=True)
+        
+        self.temp_dir = session_dir / "_temp"
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        
+        self.log(f"Manual session directory: {session_dir}")
+        
+        # Fetch video info only (for channel name / credit watermark)
+        self.set_progress("Fetching video info...", 0.1)
+        video_info = self.fetch_video_info_only(url)
+        self.channel_name = video_info.get("channel", "") if video_info else ""
+        
+        if self.is_cancelled():
+            return None
+        
+        session_data = {
+            "session_dir": str(session_dir),
+            "url": url,
+            "video_info": video_info or {},
+            "created_at": datetime.now().isoformat(),
+            "status": "manual",
+            "mode": "manual"
+        }
+        
+        session_data_file = session_dir / "session_data.json"
+        with open(session_data_file, "w", encoding="utf-8") as f:
+            json.dump(session_data, f, indent=2, ensure_ascii=False)
+        
+        self.log(f"Session data saved to: {session_data_file}")
         return session_data
     
     def process_selected_highlights(self, url: str, selected_highlights: list, 

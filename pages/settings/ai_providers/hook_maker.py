@@ -10,9 +10,29 @@ from pages.settings.ai_providers.base_provider import BaseProviderSettingsPage
 class HookMakerSettingsPage(BaseProviderSettingsPage):
     """Settings page for Hook Maker AI provider"""
     
-    # Use manual input instead of dropdown
-    USE_MANUAL_INPUT = True
-    DEFAULT_MODEL = "tts-1-hd"
+    # Use dynamic dropdown with Load button (like Highlight Finder),
+    # pre-seeded with common TTS models so custom API providers are supported.
+    FIXED_MODELS = None
+    USE_MANUAL_INPUT = False
+    DEFAULT_MODEL = "canopylabs/orpheus-v1-english"
+    SUGGESTED_MODELS = ["canopylabs/orpheus-v1-english", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+    # Hook Maker supports a configurable Voice
+    SHOW_VOICE_FIELD = True
+    DEFAULT_VOICE = "tara"
+    # Per-provider model presets
+    PROVIDER_MODEL_PRESETS = {
+        "groq": ["canopylabs/orpheus-v1-english", "canopylabs/orpheus-arabic-saudi"],
+        "openai": ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
+        "ytclip": ["tts-1", "tts-1-hd"],
+        "custom": ["canopylabs/orpheus-v1-english", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
+    }
+    # Per-provider voice presets
+    PROVIDER_VOICE_PRESETS = {
+        "groq": "tara",
+        "openai": "nova",
+        "ytclip": "nova",
+        "custom": "tara",
+    }
     
     def __init__(self, parent, config, on_save_callback, on_back_callback):
         super().__init__(

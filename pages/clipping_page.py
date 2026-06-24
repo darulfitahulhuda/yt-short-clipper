@@ -9,12 +9,13 @@ from utils.logger import get_error_log_path
 class ClippingPage(ctk.CTkFrame):
     """Clipping page - shows progress during video clipping"""
     
-    def __init__(self, parent, on_cancel_callback, on_back_callback, on_open_output_callback, on_browse_callback):
+    def __init__(self, parent, on_cancel_callback, on_back_callback, on_open_output_callback, on_browse_callback, on_seo_callback=None):
         super().__init__(parent)
         self.on_cancel = on_cancel_callback
         self.on_back = on_back_callback
         self.on_open_output = on_open_output_callback
         self.on_browse = on_browse_callback
+        self.on_seo = on_seo_callback
         
         self.create_ui()
     
@@ -98,6 +99,10 @@ class ClippingPage(ctk.CTkFrame):
         self.open_btn = ctk.CTkButton(row2, text="📂 Open Output", height=45, state="disabled", command=self.on_open_output)
         self.open_btn.pack(side="left", fill="x", expand=True, padx=(0, 5))
         
+        self.seo_btn = ctk.CTkButton(row2, text="📝 SEO Metadata", height=45, state="disabled",
+            fg_color="#8e44ad", hover_color="#9b59b6", command=self._on_seo)
+        self.seo_btn.pack(side="left", fill="x", expand=True, padx=(5, 5))
+        
         self.results_btn = ctk.CTkButton(row2, text="📂 Browse Sessions", height=45, state="disabled", 
             fg_color="#27ae60", hover_color="#2ecc71", command=self.on_browse)
         self.results_btn.pack(side="left", fill="x", expand=True, padx=(5, 0))
@@ -116,6 +121,7 @@ class ClippingPage(ctk.CTkFrame):
         self.open_btn.configure(state="disabled")
         self.back_btn.configure(state="disabled")
         self.results_btn.configure(state="disabled")
+        self.seo_btn.configure(state="disabled")
     
     def update_progress(self, current: int, total: int, clip_title: str = ""):
         """Update progress bar and text"""
@@ -139,6 +145,7 @@ class ClippingPage(ctk.CTkFrame):
         self.open_btn.configure(state="normal")
         self.back_btn.configure(state="normal")
         self.results_btn.configure(state="normal")
+        self.seo_btn.configure(state="normal")
         self.current_clip_label.configure(text="✓ Complete")
     
     def on_cancelled(self):
@@ -161,3 +168,8 @@ class ClippingPage(ctk.CTkFrame):
         self.cancel_btn.configure(state="disabled")
         self.back_btn.configure(state="normal")
         self.current_clip_label.configure(text="✗ Failed")
+
+    def _on_seo(self):
+        """Open SEO metadata dialog"""
+        if self.on_seo:
+            self.on_seo()

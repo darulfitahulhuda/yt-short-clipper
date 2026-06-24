@@ -192,6 +192,13 @@ class APIStatusPage(ctk.CTkFrame):
                 try:
                     client = OpenAI(api_key=api_key, base_url=base_url)
                     
+                    # Audio models (Whisper/TTS) are served from separate
+                    # endpoints and are frequently NOT listed in /v1/models.
+                    # For caption_maker and hook_maker, a successful connection
+                    # is a strong enough signal; we don't require the model to
+                    # appear in the models list.
+                    is_audio_provider = provider_key in ("caption_maker", "hook_maker")
+                    
                     try:
                         models_response = client.models.list()
                         available_models = [m.id for m in models_response.data]
@@ -200,6 +207,14 @@ class APIStatusPage(ctk.CTkFrame):
                             self.after(0, lambda sl=status_label, il=info_label, m=model: (
                                 sl.configure(text="✓ Connected", text_color="green"),
                                 il.configure(text=f"Model: {m}")
+                            ))
+                        elif is_audio_provider:
+                            # Connection works but model isn't in the list.
+                            # This is expected for many providers (e.g. Groq)
+                            # that serve audio models from separate endpoints.
+                            self.after(0, lambda sl=status_label, il=info_label, m=model: (
+                                sl.configure(text="✓ Connected", text_color="green"),
+                                il.configure(text=f"Model: {m} (audio)")
                             ))
                         else:
                             self.after(0, lambda sl=status_label, il=info_label, m=model: (

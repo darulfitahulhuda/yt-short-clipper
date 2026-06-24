@@ -134,6 +134,11 @@ class PageHeader(ctk.CTkFrame):
                 width=85, height=40, font=ctk.CTkFont(size=11),
                 fg_color=("#2b2b2b", "#1a1a1a"), hover_color=("#3a3a3a", "#2a2a2a"), corner_radius=10,
                 command=lambda: self.app.show_page("lib_status")).pack(side="left", padx=3)
+            
+            ctk.CTkButton(nav_frame, text="🧰 Tools", compound="left",
+                width=80, height=40, font=ctk.CTkFont(size=11),
+                fg_color=("#2b2b2b", "#1a1a1a"), hover_color=("#3a3a3a", "#2a2a2a"), corner_radius=10,
+                command=lambda: self.app.show_page("advanced_tools")).pack(side="left", padx=3)
 
 
 class PageFooter(ctk.CTkFrame):

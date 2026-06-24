@@ -165,8 +165,26 @@ class HighlightSelectionPage(ctk.CTkFrame):
             
             # Title
             title = highlight.get("title", "Untitled")
-            ctk.CTkLabel(top_row, text=f"#{i}. {title}", 
-                font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(side="left", fill="x", expand=True)
+            rank = highlight.get("rank")
+            rank_prefix = f"#{rank} " if rank else f"#{i}. "
+            title_label = ctk.CTkLabel(top_row, text=f"{rank_prefix}{title}", 
+                font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
+            title_label.pack(side="left", fill="x", expand=True)
+            
+            # Viral tier badge (0-100 heuristic) — High-Impact Feature #2
+            tier = highlight.get("viral_tier")
+            score100 = highlight.get("viral_score_100")
+            if tier and score100 is not None:
+                if score100 >= 75:
+                    tier_color = "#27ae60"
+                elif score100 >= 55:
+                    tier_color = "#f39c12"
+                elif score100 >= 35:
+                    tier_color = "#e67e22"
+                else:
+                    tier_color = "#7f8c8d"
+                ctk.CTkLabel(top_row, text=f"{tier} · {int(score100)}",
+                    font=ctk.CTkFont(size=9, weight="bold"), text_color=tier_color).pack(side="right", padx=(8, 0))
             
             # Virality score badge
             virality = highlight.get("virality_score", 0)

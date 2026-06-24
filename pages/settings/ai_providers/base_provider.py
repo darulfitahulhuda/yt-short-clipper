@@ -18,6 +18,18 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
     USE_MANUAL_INPUT = False
     # Default model value when using manual input
     DEFAULT_MODEL = ""
+    # Suggested models to pre-populate the dynamic dropdown (Load mode).
+    # Lets providers like TTS/Whisper show sensible defaults while still
+    # allowing the user to fetch more models from a custom API via Load.
+    SUGGESTED_MODELS = []
+    # Show a Voice field (e.g. for TTS / Hook Maker providers)
+    SHOW_VOICE_FIELD = False
+    DEFAULT_VOICE = "nova"
+    # Per-provider model presets, applied when the provider dropdown changes.
+    # Keys are provider type keys: ytclip / openai / groq / custom.
+    PROVIDER_MODEL_PRESETS = {}
+    # Per-provider voice presets (only used when SHOW_VOICE_FIELD is True).
+    PROVIDER_VOICE_PRESETS = {}
     
     def __init__(self, parent, title, provider_key, config, on_save_callback, on_back_callback):
         self.config = config
@@ -42,7 +54,7 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
         
         self.provider_type_var = ctk.StringVar(value="ytclip")
         self.provider_dropdown = ctk.CTkOptionMenu(type_frame, 
-            values=["🎬 YT CLIP AI", "🤖 OPEN AI", "⚙️ CUSTOM"],
+            values=["🎬 YT CLIP AI", "🤖 OPEN AI", "⚡ GROQ", "⚙️ CUSTOM"],
             variable=self.provider_type_var, height=36,
             command=self._on_provider_type_changed)
         self.provider_dropdown.pack(fill="x", pady=(5, 0))
@@ -106,14 +118,28 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
                 self.load_btn = None
             else:
                 # Dynamic dropdown with load button
+                initial_values = list(self.SUGGESTED_MODELS) if self.SUGGESTED_MODELS else ["-- Click Load to fetch models --"]
                 self.model_dropdown = ctk.CTkOptionMenu(model_row, 
-                    values=["-- Click Load to fetch models --"],
+                    values=initial_values,
                     variable=self.model_var, height=36, width=200)
                 self.model_dropdown.pack(side="left", fill="x", expand=True, padx=(0, 5))
                 
                 self.load_btn = ctk.CTkButton(model_row, text="🔄 Load", width=80, height=36,
                     command=self.load_models)
                 self.load_btn.pack(side="right")
+        
+        # Voice section (optional, e.g. for TTS / Hook Maker)
+        self.voice_entry = None
+        if self.SHOW_VOICE_FIELD:
+            voice_section = self.create_section("Voice")
+            voice_frame = ctk.CTkFrame(voice_section, fg_color="transparent")
+            voice_frame.pack(fill="x", padx=15, pady=(0, 12))
+            ctk.CTkLabel(voice_frame, text="Voice name", font=ctk.CTkFont(size=11)).pack(anchor="w")
+            self.voice_entry = ctk.CTkEntry(voice_frame, placeholder_text=self.DEFAULT_VOICE, height=36)
+            self.voice_entry.pack(fill="x", pady=(5, 0))
+            ctk.CTkLabel(voice_frame,
+                text="OpenAI: nova, alloy, echo, onyx, shimmer...\nGroq: tara, leah, josh, hannah, dan...",
+                font=ctk.CTkFont(size=9), text_color="gray", justify="left").pack(anchor="w", pady=(4, 0))
         
         # Actions
         actions_frame = ctk.CTkFrame(self.content, fg_color="transparent")
@@ -128,10 +154,30 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
     
     def _on_provider_type_changed(self, value):
         """Handle provider type dropdown change"""
-        if "CUSTOM" in value:
+        ptype = self._get_provider_type_key()
+        # Show base URL section for CUSTOM and GROQ (pre-filled for Groq)
+        if ptype in ("custom", "groq"):
             self.url_section.pack(fill="x", pady=(0, 10), after=self.content.winfo_children()[1])
+            if ptype == "groq":
+                self.url_entry.delete(0, "end")
+                self.url_entry.insert(0, "https://api.groq.com/openai/v1")
         else:
             self.url_section.pack_forget()
+        # Apply provider-specific model/voice presets
+        self._apply_provider_presets(ptype)
+    
+    def _apply_provider_presets(self, ptype):
+        """Apply provider-specific model and voice presets."""
+        models = self.PROVIDER_MODEL_PRESETS.get(ptype)
+        if not self.USE_MANUAL_INPUT and self.model_dropdown is not None and models:
+            current_values = [v for v in self.model_dropdown.cget("values") if not v.startswith("--")]
+            merged = list(dict.fromkeys(models + current_values))
+            self.model_dropdown.configure(values=merged)
+            self.model_var.set(models[0])
+        if self.SHOW_VOICE_FIELD and self.voice_entry is not None:
+            voice = self.PROVIDER_VOICE_PRESETS.get(ptype, self.DEFAULT_VOICE)
+            self.voice_entry.delete(0, "end")
+            self.voice_entry.insert(0, voice)
     
     def _get_provider_type_key(self):
         """Get provider type key from dropdown value"""
@@ -140,6 +186,8 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
             return "ytclip"
         elif "OPEN AI" in value:
             return "openai"
+        elif "GROQ" in value:
+            return "groq"
         else:
             return "custom"
     
@@ -150,6 +198,8 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
             return "https://ai-api.ytclip.org/v1"
         elif ptype == "openai":
             return "https://api.openai.com/v1"
+        elif ptype == "groq":
+            return self.url_entry.get().strip() or "https://api.groq.com/openai/v1"
         else:
             return self.url_entry.get().strip() or "https://api.openai.com/v1"
     
@@ -188,12 +238,15 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
         self.models_list = models
         
         if models:
-            # Update dropdown with loaded models
-            self.model_dropdown.configure(values=models)
-            # Keep current selection if valid, otherwise select first
+            # Merge loaded models with current dropdown values (keeps
+            # suggested models), drop placeholder hints, dedupe (preserve order)
+            current_values = [v for v in self.model_dropdown.cget("values") if not v.startswith("--")]
+            merged = list(dict.fromkeys(current_values + models))
+            self.model_dropdown.configure(values=merged)
+            # Keep current selection if still valid, otherwise select first
             current = self.model_var.get()
-            if current not in models:
-                self.model_var.set(models[0])
+            if current not in merged:
+                self.model_var.set(merged[0])
             messagebox.showinfo("Success", f"Loaded {len(models)} models")
         else:
             messagebox.showwarning("Warning", "No models found")
@@ -206,7 +259,10 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
     def validate_config(self):
         """Validate provider configuration"""
         api_key = self.key_entry.get().strip()
-        model = self.model_var.get().strip()
+        if self.USE_MANUAL_INPUT:
+            model = self.model_entry.get().strip() if self.model_entry else ""
+        else:
+            model = self.model_var.get().strip() if self.model_var else ""
         url = self.get_base_url()
         
         if not api_key:
@@ -240,6 +296,9 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
         base_url = provider.get("base_url", "")
         if "ytclip" in base_url:
             self.provider_type_var.set("🎬 YT CLIP AI")
+        elif "groq" in base_url:
+            self.provider_type_var.set("⚡ GROQ")
+            self.url_section.pack(fill="x", pady=(0, 10), after=self.content.winfo_children()[1])
         elif "openai.com" in base_url:
             self.provider_type_var.set("🤖 OPEN AI")
         else:
@@ -251,6 +310,14 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
         
         self.key_entry.delete(0, "end")
         self.key_entry.insert(0, provider.get("api_key", ""))
+        
+        # Ensure model dropdown includes presets for the current provider type
+        ptype = self._get_provider_type_key()
+        preset_models = self.PROVIDER_MODEL_PRESETS.get(ptype)
+        if not self.USE_MANUAL_INPUT and self.model_dropdown is not None and preset_models:
+            current_values = [v for v in self.model_dropdown.cget("values") if not v.startswith("--")]
+            merged = list(dict.fromkeys(preset_models + current_values))
+            self.model_dropdown.configure(values=merged)
         
         saved_model = provider.get("model", "")
         
@@ -264,19 +331,24 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
                 self.model_entry.insert(0, self.DEFAULT_MODEL)
         else:
             # Dropdown mode
-            if saved_model:
-                if self.FIXED_MODELS:
-                    # For fixed models, just set the value
-                    if saved_model in self.FIXED_MODELS:
-                        self.model_var.set(saved_model)
-                    else:
-                        self.model_var.set(self.FIXED_MODELS[0])
+            selected = saved_model or self.DEFAULT_MODEL
+            
+            if self.FIXED_MODELS:
+                # Fixed dropdown
+                if selected in self.FIXED_MODELS:
+                    self.model_var.set(selected)
                 else:
-                    # For dynamic models, add to dropdown if not empty
-                    self.model_var.set(saved_model)
-                    current_values = list(self.model_dropdown.cget("values"))
-                    if saved_model not in current_values:
-                        self.model_dropdown.configure(values=[saved_model] + current_values)
+                    self.model_var.set(self.FIXED_MODELS[0])
+            else:
+                # Dynamic dropdown (with Load button)
+                current_values = [v for v in self.model_dropdown.cget("values") if not v.startswith("--")]
+                if selected:
+                    self.model_var.set(selected)
+                    if selected not in current_values:
+                        current_values = [selected] + current_values
+                    self.model_dropdown.configure(values=current_values)
+                elif current_values:
+                    self.model_var.set(current_values[0])
         
         # Load system message if textbox exists
         if self.system_message_textbox:
@@ -286,6 +358,16 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
                 system_message = config_dict.get("system_prompt", "")
             self.system_message_textbox.delete("1.0", "end")
             self.system_message_textbox.insert("1.0", system_message)
+        
+        # Load voice if voice field exists
+        if self.voice_entry is not None:
+            saved_voice = provider.get("voice", "")
+            self.voice_entry.delete(0, "end")
+            if saved_voice:
+                self.voice_entry.insert(0, saved_voice)
+            else:
+                # Use the preset/default voice for the current provider
+                self.voice_entry.insert(0, self.PROVIDER_VOICE_PRESETS.get(ptype, self.DEFAULT_VOICE))
     
     def save_settings(self):
         """Save settings"""
@@ -330,6 +412,12 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
             system_message = self.system_message_textbox.get("1.0", "end").strip()
             if system_message:
                 provider_config["system_message"] = system_message
+        
+        # Save voice if voice field exists
+        if self.voice_entry is not None:
+            voice = self.voice_entry.get().strip()
+            if voice:
+                provider_config["voice"] = voice
         
         config_dict["ai_providers"][self.provider_key] = provider_config
         

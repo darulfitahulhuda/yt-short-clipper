@@ -120,7 +120,7 @@ SPECIALIZED_MODELS = {
         "ytclip": ["whisper-1"],
         "openai": ["whisper-1"],  # Special case for whisper
         "google": [],  # Gemini doesn't have whisper equivalent
-        "groq": [],
+        "groq": ["whisper-large-v3", "whisper-large-v3-turbo"],
     },
     "hook_maker": {
         "ytclip": ["tts-1-hd", "tts-1"],
