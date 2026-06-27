@@ -63,8 +63,8 @@ class ViralScorer:
 
     def __init__(
         self,
-        ideal_duration: float = 90.0,
-        duration_tolerance: float = 30.0,
+        ideal_duration: float = 45.0,
+        duration_tolerance: float = 15.0,
         log_callback: Optional[Callable[[str], None]] = None,
     ):
         self.ideal_duration = ideal_duration

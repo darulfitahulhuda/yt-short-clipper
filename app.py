@@ -281,6 +281,41 @@ class YTShortClipperApp(ctk.CTk):
         self.subtitle_loading = ctk.CTkLabel(self.subtitle_frame, text="⏳ Loading...", 
             font=ctk.CTkFont(size=10), text_color="gray")
         
+        # Whisper fallback UI (shown only when no subtitle is available).
+        # Lets the user transcribe the video with the Caption Maker (Whisper) API.
+        self.whisper_fallback_frame = ctk.CTkFrame(self.subtitle_frame, fg_color="transparent")
+        
+        ctk.CTkLabel(self.whisper_fallback_frame,
+            text="No subtitle found. Transcribe with AI instead:",
+            font=ctk.CTkFont(size=10), anchor="w", text_color="#e0a020").pack(fill="x", pady=(0, 4))
+        
+        whisper_model_frame = ctk.CTkFrame(self.whisper_fallback_frame, fg_color="transparent")
+        whisper_model_frame.pack(fill="x", pady=(0, 4))
+        
+        ctk.CTkLabel(whisper_model_frame, text="Whisper Model", font=ctk.CTkFont(size=10),
+            text_color="gray").pack(side="left", padx=(0, 6))
+        
+        # Default to turbo (fast & cheap on Groq). Users can pick a cheaper/other option.
+        self.whisper_model_var = ctk.StringVar(value="whisper-large-v3-turbo")
+        self.whisper_model_dropdown = ctk.CTkOptionMenu(whisper_model_frame,
+            variable=self.whisper_model_var,
+            values=[
+                "whisper-large-v3-turbo",
+                "whisper-large-v3",
+                "whisper-1",
+            ],
+            width=180, height=28, font=ctk.CTkFont(size=10),
+            fg_color=("#2b2b2b", "#1a1a1a"),
+            button_color=("#3a3a3a", "#2a2a2a"), button_hover_color=("#4a4a4a", "#3a3a3a"))
+        self.whisper_model_dropdown.pack(side="left")
+        
+        self.whisper_start_btn = ctk.CTkButton(self.whisper_fallback_frame,
+            text="🎙️ Find Highlights with AI (Whisper)", height=36,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=("#27ae60", "#2ecc71"), hover_color=("#229954", "#27ae60"),
+            corner_radius=8, command=self.start_whisper_fallback_processing)
+        self.whisper_start_btn.pack(fill="x")
+        
         # Clip Count
         ctk.CTkLabel(left_col, text="Clip Count", font=ctk.CTkFont(size=11, weight="bold"), 
             anchor="w").pack(fill="x", pady=(3, 3))
@@ -746,6 +781,7 @@ class YTShortClipperApp(ctk.CTk):
             self.create_preview_placeholder()
             # Reset subtitle dropdown to disabled state
             self.subtitle_loading.pack_forget()
+            self.whisper_fallback_frame.pack_forget()
             self.subtitle_dropdown.configure(state="disabled", values=["id - Indonesian"])
             self.subtitle_var.set("id - Indonesian")
             # Disable start button when URL is invalid or cookies missing
@@ -911,8 +947,9 @@ class YTShortClipperApp(ctk.CTk):
         """Handle subtitle fetch error"""
         debug_log(f"Subtitle fetch error: {error}")
         self.subtitle_loaded = False
-        # Hide loading, keep dropdown disabled
+        # Hide loading + fallback UI, keep dropdown disabled
         self.subtitle_loading.pack_forget()
+        self.whisper_fallback_frame.pack_forget()
         self.subtitle_dropdown.configure(state="disabled")
         # Show error to user
         messagebox.showerror("Subtitle Error", f"Failed to fetch subtitles:\n\n{error}")
@@ -921,8 +958,9 @@ class YTShortClipperApp(ctk.CTk):
     
     def show_subtitle_selector(self, subtitles: list):
         """Show subtitle selector with available options"""
-        # Hide loading
+        # Hide loading and any fallback UI
         self.subtitle_loading.pack_forget()
+        self.whisper_fallback_frame.pack_forget()
         
         # Create dropdown options
         options = [f"{sub['code']} - {sub['name']}" for sub in subtitles]
@@ -946,8 +984,8 @@ class YTShortClipperApp(ctk.CTk):
     def show_no_subtitle_fallback(self):
         """Handle case where no subtitles are available.
         
-        Since the new flow requires subtitles (no video download for Whisper),
-        we disable the Find Highlights button and inform the user.
+        Reveals the AI transcription (Whisper) fallback so the user can still
+        find highlights by transcribing the video audio with the Caption Maker API.
         """
         # Hide loading
         self.subtitle_loading.pack_forget()
@@ -957,10 +995,25 @@ class YTShortClipperApp(ctk.CTk):
         self.subtitle_var.set(no_sub_option)
         self.subtitle_dropdown.configure(values=[no_sub_option], state="disabled")
         
-        # Do NOT mark as loaded — this prevents Find Highlights button from enabling
+        # Do NOT mark as loaded — this prevents the normal Find Highlights button
         self.subtitle_loaded = False
         
-        # Update start button state (will be disabled)
+        # Reveal the Whisper fallback UI
+        self.whisper_fallback_frame.pack(fill="x", pady=(6, 2))
+        
+        # Only enable the fallback button if Caption Maker (Whisper) is configured
+        ai_providers = self.config.get("ai_providers", {})
+        cm_api_key = ai_providers.get("caption_maker", {}).get("api_key", "").strip()
+        if cm_api_key:
+            self.whisper_start_btn.configure(
+                state="normal",
+                text="🎙️ Find Highlights with AI (Whisper)")
+        else:
+            self.whisper_start_btn.configure(
+                state="disabled",
+                text="🎙️ Configure Caption Maker in Settings first")
+        
+        # Update start button state (normal button stays disabled)
         self.update_start_button_state()
     
     def load_thumbnail(self, video_id: str):
@@ -1175,7 +1228,7 @@ class YTShortClipperApp(ctk.CTk):
         viral = tools.get("viral_ranking", {})
         try:
             core._viral_prefer_high = bool(viral.get("prefer_high_score", True))
-            core._viral_ideal_duration = float(viral.get("ideal_duration", 90.0))
+            core._viral_ideal_duration = float(viral.get("ideal_duration", 45.0))
         except Exception:
             pass
         # Caption template (Content-Quality Feature #8)
@@ -1395,6 +1448,137 @@ class YTShortClipperApp(ctk.CTk):
             error_msg = str(e)
             debug_log(f"ERROR: {error_msg}")
             log_error(f"Find highlights failed for URL: {url}", e)
+            
+            if self.cancelled or "cancel" in error_msg.lower():
+                self.after(0, self.on_cancelled)
+            else:
+                self.after(0, lambda: self.on_error(error_msg))
+    
+    def start_whisper_fallback_processing(self):
+        """Validate inputs and launch the AI-transcription (Whisper) highlight flow.
+
+        Triggered by the 'Find Highlights with AI (Whisper)' button shown when a
+        video has no subtitle. Downloads the full video, transcribes it with the
+        Caption Maker (Whisper) API, then finds highlights.
+        """
+        url = self.url_var.get().strip()
+        if not extract_video_id(url):
+            messagebox.showerror("Error", "Enter a valid YouTube URL!")
+            return
+        
+        # Caption Maker (Whisper) is mandatory for this path
+        ai_providers = self.config.get("ai_providers", {})
+        cm_config = ai_providers.get("caption_maker", {})
+        cm_api_key = cm_config.get("api_key", "").strip()
+        if not cm_api_key:
+            messagebox.showerror(
+                "Caption Maker Not Configured",
+                "AI transcription needs the Caption Maker (Whisper) API.\n\n"
+                "Please set it up in:\n"
+                "Settings → AI API Settings → Caption Maker"
+            )
+            return
+        
+        # Highlight Finder is also required
+        hf_config = ai_providers.get("highlight_finder", {})
+        if not hf_config.get("api_key", "").strip() or not hf_config.get("model", "").strip():
+            messagebox.showerror(
+                "Highlight Finder Not Configured",
+                "Finding highlights needs the Highlight Finder API.\n\n"
+                "Please set it up in:\nSettings → AI API Settings → Highlight Finder"
+            )
+            return
+        
+        # Clip count validation
+        try:
+            num_clips = int(self.clips_var.get())
+            if not 1 <= num_clips <= 10:
+                raise ValueError()
+        except Exception:
+            messagebox.showerror("Error", "Clips must be 1-10!")
+            return
+        
+        # Desired language for transcription hint (from subtitle dropdown, e.g. "id")
+        subtitle_selection = self.subtitle_var.get()
+        subtitle_lang = subtitle_selection.split(" - ")[0] if " - " in subtitle_selection else "id"
+        # If the only option was the "none" fallback, default to Indonesian
+        if not subtitle_lang or subtitle_lang == "none":
+            subtitle_lang = "id"
+        
+        whisper_model = self.whisper_model_var.get().strip() or "whisper-large-v3-turbo"
+        
+        # Reset UI
+        self.processing = True
+        self.cancelled = False
+        self.token_usage = {"gpt_input": 0, "gpt_output": 0, "whisper_seconds": 0, "tts_chars": 0}
+        
+        # Use the 3-step transcription layout (Download → Transcribe → Find Highlights)
+        self.pages["processing"].switch_to_transcription_mode()
+        self.steps = self.pages["processing"].steps
+        self.pages["processing"].reset_ui()
+        # reset_ui resets the step cards but keeps the 3-step layout intact
+        self.pages["processing"].update_status("Downloading video for AI transcription...")
+        
+        self.show_page("processing")
+        
+        output_dir = self.config.get("output_dir", str(OUTPUT_DIR))
+        model = self.config.get("model", "gpt-4.1")
+        
+        threading.Thread(
+            target=self.run_whisper_fallback,
+            args=(url, num_clips, output_dir, model, subtitle_lang, whisper_model),
+            daemon=True
+        ).start()
+    
+    def run_whisper_fallback(self, url, num_clips, output_dir, model, subtitle_lang, whisper_model):
+        """Background worker: download video → transcribe with Whisper → find highlights."""
+        try:
+            from clipper_core import AutoClipperCore
+            
+            def log_with_debug(msg):
+                debug_log(msg)
+                self.after(0, lambda: self.update_status(msg))
+            
+            ai_providers = self.config.get("ai_providers", {})
+            highlight_finder = ai_providers.get("highlight_finder", {})
+            system_prompt = highlight_finder.get("system_message") or self.config.get("system_prompt", None)
+            temperature = self.config.get("temperature", 1.0)
+            
+            # Override the Caption Maker (Whisper) model with the user's choice for this run
+            import copy
+            ai_providers_override = copy.deepcopy(ai_providers)
+            ai_providers_override.setdefault("caption_maker", {})["model"] = whisper_model
+            
+            core = AutoClipperCore(
+                client=self.client,
+                ffmpeg_path=get_ffmpeg_path(),
+                ytdlp_path=get_ytdlp_path(),
+                output_dir=output_dir,
+                model=model,
+                temperature=temperature,
+                system_prompt=system_prompt,
+                ai_providers=ai_providers_override,
+                subtitle_language=subtitle_lang,
+                log_callback=log_with_debug,
+                progress_callback=lambda s, p: self.after(0, lambda: self.update_progress(s, p)),
+                token_callback=lambda a, b, c, d: self.after(0, lambda: self.update_tokens(a, b, c, d)),
+                cancel_check=lambda: self.cancelled
+            )
+            
+            self._apply_advanced_tools(core)
+            
+            result = core.find_highlights_only_with_whisper(url, num_clips)
+            
+            if not self.cancelled and result:
+                self.session_data = result
+                self.after(0, self.show_highlight_selection)
+            elif self.cancelled:
+                self.after(0, self.on_cancelled)
+        
+        except Exception as e:
+            error_msg = str(e)
+            debug_log(f"ERROR (Whisper fallback): {error_msg}")
+            log_error(f"Whisper fallback failed for URL: {url}", e)
             
             if self.cancelled or "cancel" in error_msg.lower():
                 self.after(0, self.on_cancelled)
@@ -1755,6 +1939,16 @@ class YTShortClipperApp(ctk.CTk):
             
             self._apply_advanced_tools(core)
             
+            # Restore channel name from session data so the credit watermark
+            # (if enabled) is actually burned into the clips. This core is a
+            # fresh instance whose channel_name defaults to "".
+            saved_info = self.session_data.get("video_info", {}) or {}
+            core.channel_name = (
+                saved_info.get("channel")
+                or saved_info.get("channel_name")
+                or ""
+            )
+            
             # Process selected highlights
             # New flow: download sections per clip using URL
             # Old flow (backward compat): use existing video_path
@@ -1880,11 +2074,17 @@ class YTShortClipperApp(ctk.CTk):
         
         # Load created clips in results page
         self.pages["results"].load_clips()
+
+        # Auto-generate SEO metadata (title, description, trending tags)
+        self._maybe_auto_generate_seo()
     
     def on_clipping_complete(self):
         """Called when clipping completes successfully"""
         self.processing = False
         self.pages["clipping"].on_complete()
+
+        # Auto-generate SEO metadata (title, description, trending tags)
+        self._maybe_auto_generate_seo()
     
     def show_seo_metadata(self):
         """Open SEO metadata dialog for clips in the current session"""
@@ -1931,6 +2131,128 @@ class YTShortClipperApp(ctk.CTk):
         
         from dialogs.seo_metadata import SEOMetadataDialog
         SEOMetadataDialog(self, clips, yt_client, model, temperature)
+    
+    def _resolve_session_clips_dir(self):
+        """Resolve the clips directory for the current session/output.
+
+        Prefers the active 2-phase session folder; falls back to default output dir.
+        Returns a Path or None.
+        """
+        session_dir = self.session_data.get("session_dir") if self.session_data else None
+        if session_dir:
+            clips_dir = Path(session_dir) / "clips"
+            if clips_dir.exists():
+                return clips_dir
+        output_dir = Path(self.config.get("output_dir", str(OUTPUT_DIR)))
+        return output_dir if output_dir.exists() else None
+
+    def _maybe_auto_generate_seo(self):
+        """Kick off automatic SEO generation after a clip is finished.
+
+        Runs only if Auto SEO is enabled in config. Executes in a background
+        thread so it never blocks the UI.
+        """
+        seo_config = self.config.get("auto_seo", {})
+        if not seo_config.get("enabled", False):
+            return
+
+        clips_dir = self._resolve_session_clips_dir()
+        if not clips_dir:
+            return
+
+        # Collect clips that have a data.json
+        clip_items = []
+        for folder in sorted(d for d in clips_dir.iterdir() if d.is_dir() and not d.name.startswith("_")):
+            data_file = folder / "data.json"
+            if data_file.exists():
+                clip_items.append(folder)
+
+        if not clip_items:
+            return
+
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+        platform = seo_config.get("platform", "youtube")
+        research_tags = seo_config.get("research_trending_tags", True)
+        max_tags = int(seo_config.get("max_tags", 12))
+
+        # Mark clips already processed this run to avoid duplicate work on reload
+        if not hasattr(self, "_auto_seo_done"):
+            self._auto_seo_done = set()
+        already_done = self._auto_seo_done
+        pending = [f for f in clip_items if str(f) not in already_done]
+        if not pending:
+            return
+
+        debug_log(f"[Auto SEO] Generating metadata for {len(pending)} clip(s)...")
+
+        def worker():
+            try:
+                from youtube_uploader import generate_seo_metadata
+                from hashtag_researcher import HashtagResearcher
+
+                researcher = HashtagResearcher(
+                    client=yt_client, model=model, temperature=temperature,
+                    log_callback=lambda m: debug_log(f"[Auto SEO] {m}"),
+                ) if research_tags else None
+
+                for folder in pending:
+                    try:
+                        data_file = folder / "data.json"
+                        with open(data_file, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+
+                        title = data.get("title", "Untitled")
+                        hook_text = data.get("hook_text", title)
+                        transcript = data.get("transcript_text", "")
+
+                        metadata = generate_seo_metadata(
+                            yt_client, title, hook_text, model, temperature
+                        )
+
+                        # Enrich tags with trending research
+                        if researcher is not None:
+                            trending = researcher.research(
+                                clip_title=title,
+                                hook_text=hook_text,
+                                transcript_text=transcript,
+                                platform=platform,
+                                max_tags=max_tags,
+                                use_ai=True,
+                            )
+                            # Merge: AI-generated + researched trending tags (dedupe)
+                            base_tags = metadata.get("tags", []) or []
+                            seen = set()
+                            merged = []
+                            for t in base_tags + trending:
+                                key = (t or "").lower().lstrip("#").replace(" ", "")
+                                if key and key not in seen:
+                                    seen.add(key)
+                                    merged.append(t)
+                            metadata["tags"] = merged[:max_tags]
+
+                        data["youtube_title"] = metadata.get("title", title)
+                        data["youtube_description"] = metadata.get("description", "")
+                        data["youtube_tags"] = metadata.get("tags", [])
+
+                        with open(data_file, "w", encoding="utf-8") as f:
+                            json.dump(data, f, ensure_ascii=False, indent=2)
+
+                        debug_log(f"[Auto SEO] ✓ {folder.name}: {data['youtube_title'][:50]}")
+                    except Exception as e:
+                        debug_log(f"[Auto SEO] ✗ Failed {folder.name}: {e}")
+
+                debug_log("[Auto SEO] Done.")
+            except Exception as e:
+                debug_log(f"[Auto SEO] Error: {e}")
+            finally:
+                for folder in pending:
+                    already_done.add(str(folder))
+
+        threading.Thread(target=worker, daemon=True).start()
     
     def on_clipping_error(self, error: str):
         """Called when clipping encounters an error"""

@@ -25,6 +25,7 @@ DEFAULT_CORNER_RADIUS = 0
 DEFAULT_POS_X = 0.5      # horizontal center
 DEFAULT_POS_Y = 0.333    # 1/3 from top (matches the old start_y = height // 3)
 DEFAULT_FONT_SIZE = 0.054  # ~58 / 1080, expressed as fraction of video width
+DEFAULT_TTS_SPEED = 1.0   # hook voice speech speed (1.0 = normal)
 
 
 class HookStyleSettingsSubPage(BaseSettingsSubPage):
@@ -229,6 +230,50 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.radius_label = ctk.CTkLabel(radius_row, text="0 px", width=60, anchor="e")
         self.radius_label.pack(side="right")
 
+        # Animation (modern hook motion)
+        ctk.CTkLabel(
+            controls, text="Animation",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        ctk.CTkLabel(
+            controls,
+            text="Ken Burns = slow zoom on background. Pop = text pops in.",
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+        ).pack(anchor="w", pady=(0, 5))
+        self.animation_values = ["Ken Burns + Pop", "Ken Burns", "Pop Only", "None (Static)"]
+        self.animation_keys = ["ken_burns+pop", "ken_burns", "pop", "none"]
+        self.animation_var = ctk.StringVar(value=self.animation_values[0])
+        ctk.CTkOptionMenu(
+            controls, values=self.animation_values, variable=self.animation_var,
+            height=36,
+        ).pack(fill="x", pady=(0, 15))
+
+        # Voice speed (hook narration speed)
+        ctk.CTkLabel(
+            controls, text="Voice Speed",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        ctk.CTkLabel(
+            controls,
+            text="Talking speed of the hook voice (1.0x = normal).",
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+        ).pack(anchor="w", pady=(0, 5))
+        speed_row = ctk.CTkFrame(controls, fg_color="transparent")
+        speed_row.pack(fill="x", pady=(0, 15))
+        self.tts_speed_var = ctk.DoubleVar(value=DEFAULT_TTS_SPEED)
+        ctk.CTkSlider(
+            speed_row,
+            from_=0.5,
+            to=2.0,
+            variable=self.tts_speed_var,
+            command=lambda _v: self._update_speed_label(),
+            number_of_steps=30,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.tts_speed_label = ctk.CTkLabel(speed_row, text="1.0x", width=50, anchor="e")
+        self.tts_speed_label.pack(side="right")
+
         # Position fields (read-only display, kept in sync with drag)
         ctk.CTkLabel(
             controls, text="Position", font=ctk.CTkFont(size=13, weight="bold")
@@ -259,6 +304,12 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
 
         # Initial preview render
         self.after(100, self._update_preview)
+
+    # ------------------------------------------------------------------
+    # Voice speed label
+    # ------------------------------------------------------------------
+    def _update_speed_label(self, *_args):
+        self.tts_speed_label.configure(text=f"{self.tts_speed_var.get():.1f}x")
 
     # ------------------------------------------------------------------
     # Color handling
@@ -437,6 +488,9 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.corner_radius_var.set(DEFAULT_CORNER_RADIUS)
         self.pos_x_var.set(DEFAULT_POS_X)
         self.pos_y_var.set(DEFAULT_POS_Y)
+        self.animation_var.set(self.animation_values[0])
+        self.tts_speed_var.set(DEFAULT_TTS_SPEED)
+        self._update_speed_label()
         self._update_preview()
 
     def load_config(self):
@@ -475,6 +529,17 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.pos_x_var.set(hook.get("position_x", DEFAULT_POS_X))
         self.pos_y_var.set(hook.get("position_y", DEFAULT_POS_Y))
 
+        # Animation mode
+        anim_key = hook.get("animation", "ken_burns+pop")
+        if anim_key in self.animation_keys:
+            self.animation_var.set(self.animation_values[self.animation_keys.index(anim_key)])
+        else:
+            self.animation_var.set(self.animation_values[0])
+
+        # Voice speed
+        self.tts_speed_var.set(float(hook.get("tts_speed", DEFAULT_TTS_SPEED)))
+        self._update_speed_label()
+
         self.after(120, self._update_preview)
 
     def save_settings(self):
@@ -486,6 +551,13 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         font_name = self.font_var.get()
         font_path = get_path_for_name(font_name) or ""
 
+        # Resolve animation dropdown back to its config key
+        try:
+            anim_idx = self.animation_values.index(self.animation_var.get())
+            animation_key = self.animation_keys[anim_idx]
+        except ValueError:
+            animation_key = "ken_burns+pop"
+
         cfg["hook_style"] = {
             "font_name": font_name,
             "font_path": font_path,
@@ -495,6 +567,8 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
             "corner_radius": int(self.corner_radius_var.get()),
             "position_x": float(self.pos_x_var.get()),
             "position_y": float(self.pos_y_var.get()),
+            "animation": animation_key,
+            "tts_speed": round(float(self.tts_speed_var.get()), 2),
         }
 
         if self.on_save_callback:

@@ -138,6 +138,12 @@ class AutoClipperCore:
             self.tts_model = hm_config.get("model", tts_model)
             # Configurable voice (OpenAI: nova; Groq Orpheus: tara, etc.)
             self.tts_voice = hm_config.get("voice", "nova")
+            # Optional voice instructions (used by gpt-4o-mini-tts for accent/language control).
+            # Defaults to Indonesian so hook audio reads Indonesian text with a natural accent.
+            self.tts_instructions = hm_config.get(
+                "instructions",
+                "Speak in Indonesian (Bahasa Indonesia) with a natural, clear, native Indonesian accent. Use correct Indonesian pronunciation."
+            )
         else:
             # Fallback to single client (backward compatibility)
             self.highlight_client = client
@@ -147,6 +153,10 @@ class AutoClipperCore:
             self.tts_model = tts_model
             self.whisper_model = "whisper-1"
             self.tts_voice = "nova"
+            self.tts_instructions = (
+                "Speak in Indonesian (Bahasa Indonesia) with a natural, clear, native Indonesian accent. "
+                "Use correct Indonesian pronunciation."
+            )
         
         # Keep original client for backward compatibility
         self.client = client
@@ -398,7 +408,38 @@ class AutoClipperCore:
             if os.path.exists(font):
                 return font
         return None
-    
+
+    def _build_tts_kwargs(self, hook_text: str) -> dict:
+        """Build kwargs for the TTS ``audio.speech.create`` call.
+
+        - ``gpt-4o-mini-tts`` (multilingual) gets an ``instructions`` prompt so it
+          speaks with the configured accent/language (Indonesian by default).
+        - ``tts-1`` / ``tts-1-hd`` only support model/voice/input/speed.
+        - Groq Orpheus does not support the ``speed`` parameter.
+        """
+        # Hook voice speech speed (configurable via hook_style settings).
+        # OpenAI TTS accepts 0.25–4.0; clamp to a safe range.
+        try:
+            tts_speed = float((self.hook_style_settings or {}).get("tts_speed", 1.0))
+        except (TypeError, ValueError):
+            tts_speed = 1.0
+        tts_speed = max(0.25, min(4.0, tts_speed))
+
+        kwargs = dict(
+            model=self.tts_model,
+            voice=self.tts_voice,
+            input=hook_text,
+            speed=tts_speed,
+        )
+        model_lower = (self.tts_model or "").lower()
+        # gpt-4o-mini-tts is the multilingual model — feed it language instructions
+        if "gpt-4o-mini-tts" in model_lower and self.tts_instructions:
+            kwargs["instructions"] = self.tts_instructions
+        # Groq Orpheus TTS does not support the speed parameter
+        if "groq.com" in str(self.tts_client.base_url):
+            kwargs.pop("speed", None)
+        return kwargs
+
     def _get_ffmpeg_font_path(self) -> str:
         """Get fontfile argument for FFmpeg drawtext filter, platform-aware"""
         font = self._find_system_font_bold()
@@ -458,16 +499,18 @@ Jika harus memilih, utamakan EMOSI & KONFLIK dibanding edukasi netral.
 ATURAN DURASI (KRITIS – TIDAK BOLEH DILANGGAR)
 ==============================================
 
-* Setiap clip HARUS 60–120 detik.
-* Target ideal: 85–95 detik.
+* Setiap clip MINIMAL 30 detik, MAKSIMAL 60 detik.
+* Target ideal: 40–55 detik.
+* 70 detik HANYA batas mutlak jika clip tidak bisa dipangkas rapi ke ≤60 detik.
 * Hitung durasi dari timestamp transcript.
 * JANGAN estimasi berdasarkan panjang teks.
 
-Jika durasi < 60 detik:
+Jika durasi < 30 detik:
 → PERPANJANG dengan konteks sebelum atau sesudahnya.
 
-Jika durasi > 120 detik:
+Jika durasi > 60 detik:
 → Pangkas bagian yang tidak relevan TANPA merusak alur cerita.
+→ Usahakan ≤60 detik. JANGAN melebihi 70 detik.
 
 ==================================================
 STRATEGI WAJIB JIKA SEGMENT IDEAL TIDAK ADA
@@ -478,11 +521,11 @@ Lakukan salah satu atau kombinasi berikut:
 1. Gabungkan beberapa bagian berurutan yang masih satu topik.
 2. Tambahkan setup sebelum punchline agar dramatis.
 3. Tambahkan payoff setelah cerita agar terasa lengkap.
-4. Pangkas filler tapi jaga minimal 60 detik.
+4. Pangkas filler tapi jaga minimal 30 detik & maksimal 60 detik.
 
 DILARANG:
 
-* Menghasilkan clip < 60 detik
+* Menghasilkan clip < 30 detik atau > 70 detik
 * Mengurangi jumlah clip
 * Mengabaikan timestamp asli
 * Mengarang timestamp
@@ -571,7 +614,7 @@ SELF-VALIDATION (WAJIB SEBELUM RETURN)
 Periksa:
 
 1. Jumlah segment = {num_clips} ?
-2. Semua durasi 60–120 detik ?
+2. Semua durasi 30–60 detik (maks mutlak 70) ?
 3. Semua punya tepat 6 field ?
 4. virality_score berupa integer 1–10 ?
 5. Tidak ada field lain ?
@@ -2399,7 +2442,7 @@ Transcript:
             self.log(f"\n💡 Error position: line {e.lineno}, column {e.colno}")
             raise Exception(f"Failed to parse GPT response as JSON: {e}\n\nFull response logged above.")
         
-        # Filter by duration (min 58s, max 120s)
+        # Filter by duration (min 30s, max 70s; ideal ≤60s)
         valid = []
         for h in highlights:
             # Fallback: convert "reason" to "description" if exists
@@ -2420,14 +2463,15 @@ Transcript:
                 h["description"] = h.get("title", "No description")
                 self.log(f"  ⚠ Missing description for '{h.get('title', 'Unknown')}', using title")
             
-            if 58 <= duration <= 120:
+            if 30 <= duration <= 100:
                 valid.append(h)
                 virality = h.get("virality_score", 5)
-                self.log(f"  ✓ {h['title']} ({duration:.0f}s) [🔥 {virality}/10]")
-            elif duration > 120:
-                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long, skipped")
-            elif duration < 58:
-                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too short, skipped")
+                over_flag = " (over 60s)" if duration > 60 else ""
+                self.log(f"  ✓ {h['title']} ({duration:.0f}s) [🔥 {virality}/10]{over_flag}")
+            elif duration > 100:
+                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long (>100s), skipped")
+            elif duration < 30:
+                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too short (<30s), skipped")
             
             if len(valid) >= num_clips:
                 break
@@ -2435,7 +2479,7 @@ Transcript:
         # If we don't have enough valid clips, warn user
         if len(valid) < num_clips:
             self.log(f"\n⚠️ WARNING: Only found {len(valid)} valid clips out of {num_clips} requested!")
-            self.log(f"   AI returned many segments that were too short (< 58s).")
+            self.log(f"   AI returned many segments outside the 30–100s window.")
             self.log(f"   Consider using a better AI model or adjusting the prompt.")
         
         # High-Impact Feature #2: Viral Scoring & Ranking — sort best-first
@@ -2443,7 +2487,7 @@ Transcript:
         try:
             from viral_scorer import ViralScorer, annotate_all
             scorer = ViralScorer(
-                ideal_duration=float(getattr(self, "_viral_ideal_duration", 90.0)),
+                ideal_duration=float(getattr(self, "_viral_ideal_duration", 45.0)),
                 log_callback=self.log,
             )
             annotate_all(valid, scorer)
@@ -2696,6 +2740,7 @@ Transcript:
             current_output = final_file
         
         # Step 6: Add credit watermark (if enabled)
+        credit_applied = False
         if self.credit_watermark_settings.get("enabled") and self.channel_name:
             if self.is_cancelled():
                 return
@@ -2717,6 +2762,7 @@ Transcript:
                 raise Exception(f"Failed to create final video with credit: {final_file}")
             
             self.log(f"  ✓ Added credit: Source: {self.channel_name}")
+            credit_applied = True
             current_step += 1
             
             # Cleanup temp file
@@ -2761,7 +2807,7 @@ Transcript:
             "has_hook": add_hook,
             "has_captions": add_captions,
             "has_watermark": self.watermark_settings.get("enabled", False),
-            "has_credit": self.credit_watermark_settings.get("enabled", False),
+            "has_credit": credit_applied,
             "channel_name": self.channel_name,
         }
         
@@ -2973,6 +3019,8 @@ Transcript:
             
             frame_count = 0
             prev_lip_distances = {}  # Track previous lip distances per face
+            last_good_face_x = None  # Hold position when no face is detected
+            no_face_count = 0
             
             while True:
                 if self.is_cancelled():
@@ -2987,7 +3035,13 @@ Transcript:
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 results = face_mesh.process(rgb_frame)
                 
-                best_face_x = orig_w / 2  # Default to center
+                # Default: hold the last known face position (NOT center) so a
+                # few undetected-face frames don't yank the crop away from the
+                # speaker. Center is only used before any face has been seen.
+                if last_good_face_x is not None:
+                    best_face_x = last_good_face_x
+                else:
+                    best_face_x = orig_w / 2  # Default to center
                 max_activity = 0
                 
                 if results.multi_face_landmarks:
@@ -3026,6 +3080,13 @@ Transcript:
                         best_face = max(faces_data, key=lambda f: f['combined_score'])
                         best_face_x = best_face['x']
                         max_activity = best_face['activity']
+                        last_good_face_x = best_face_x
+                        no_face_count = 0
+                else:
+                    no_face_count += 1
+                    # After a long stretch with no face at all, allow re-centering
+                    if no_face_count > 60 and last_good_face_x is not None:
+                        best_face_x = orig_w / 2
                 
                 # Calculate crop position
                 crop_x = int(best_face_x - crop_w / 2)
@@ -3150,54 +3211,89 @@ Transcript:
         return activity_score
     
     def _stabilize_positions_with_activity(self, positions, activities, min_shot_duration, switch_threshold):
-        """Stabilize crop positions based on activity scores"""
-        if not positions:
+        """Stabilize crop positions while keeping the active speaker in frame.
+
+        Previous implementation locked each "shot" to a SINGLE static median
+        pixel. When that median fell between speakers (or was polluted by
+        no-face center-fallback values) the crop window showed NO face for the
+        entire shot — the "several seconds with no face" bug.
+
+        This version instead continuously tracks the current speaker:
+          * Follows the speaker's head movement (light EMA) so the face stays
+            centered even if they lean/move.
+          * Only commits a deliberate camera "cut" to a NEW speaker after they
+            have been the most-active face, far enough away, for a sustained
+            window (hysteresis) and after min_shot_duration — so we still get
+            clean speaker switches without flickering.
+          * Ignores momentarily-detected non-talking faces (activity below
+            threshold) so they never steal the crop.
+        """
+        n = len(positions)
+        if n == 0:
             return positions
-        
-        # First pass: smooth positions with moving median
-        window_size = 30
-        smoothed = []
-        
-        for i in range(len(positions)):
-            start = max(0, i - window_size // 2)
-            end = min(len(positions), i + window_size // 2)
-            window = positions[start:end]
-            smoothed.append(int(np.median(window)))
-        
-        # Second pass: lock positions per shot based on activity
-        final = []
+        if n == 1:
+            return list(positions)
+
+        switch_distance = 200  # px between speakers to count as a different person
+        # How many frames a far+active candidate must dominate before we cut
+        # to them (~1s, capped so short clips still switch).
+        hold_frames = max(8, min(min_shot_duration // 3, 30))
+
+        # Pre-smooth raw per-frame positions with a short median window to kill
+        # detection jitter while preserving real head movement.
+        window = 9
+        smooth_raw = []
+        for i in range(n):
+            s = max(0, i - window // 2)
+            e = min(n, i + window // 2 + 1)
+            smooth_raw.append(int(np.median(positions[s:e])))
+
+        current_target = float(smooth_raw[0])
         shot_start = 0
-        current_position = smoothed[0] if smoothed else 0
-        
-        for i in range(len(smoothed)):
-            frames_since_switch = i - shot_start
-            
-            # Only allow switch if:
-            # 1. Minimum shot duration has passed
-            # 2. Position changed significantly
-            # 3. Activity is high enough (speaker is talking)
-            if frames_since_switch >= min_shot_duration:
-                position_diff = abs(smoothed[i] - current_position)
-                activity = activities[i] if i < len(activities) else 0
-                
-                # Switch if position changed significantly AND there's activity
-                if position_diff > 200 and activity > switch_threshold:
-                    # Lock previous shot
-                    shot_positions = smoothed[shot_start:i]
-                    if shot_positions:
-                        shot_median = int(np.median(shot_positions))
-                        final.extend([shot_median] * len(shot_positions))
-                    
+        candidate_target = current_target
+        candidate_frames = 0
+        tracked = [0] * n
+        tracked[0] = smooth_raw[0]
+
+        for i in range(1, n):
+            frames_in_shot = i - shot_start
+            activity = activities[i] if i < len(activities) else 0.0
+            pos = smooth_raw[i]
+
+            is_far = abs(pos - current_target) > switch_distance
+            talking = activity >= switch_threshold
+
+            if is_far and talking:
+                # Accumulate evidence for this candidate speaker
+                if abs(pos - candidate_target) <= switch_distance * 0.6:
+                    candidate_frames += 1
+                else:
+                    candidate_target = float(pos)
+                    candidate_frames = 1
+
+                # Commit a deliberate cut once it's sustained
+                if frames_in_shot >= min_shot_duration and candidate_frames >= hold_frames:
+                    current_target = candidate_target
                     shot_start = i
-                    current_position = smoothed[i]
-        
-        # Handle last shot
-        shot_positions = smoothed[shot_start:]
-        if shot_positions:
-            shot_median = int(np.median(shot_positions))
-            final.extend([shot_median] * len(shot_positions))
-        
-        return final if final else smoothed
+                    candidate_frames = 0
+                    candidate_target = current_target
+            else:
+                candidate_frames = 0
+
+            # Follow the current speaker: track their head when they stay near
+            # the current target; ignore far non-talking faces entirely.
+            if abs(pos - current_target) <= switch_distance:
+                current_target = current_target * 0.82 + pos * 0.18
+            tracked[i] = int(round(current_target))
+
+        # Final EMA smoothing pass for buttery, non-jittery motion.
+        alpha = 0.35
+        smoothed = [0] * n
+        smoothed[0] = float(tracked[0])
+        for i in range(1, n):
+            smoothed[i] = smoothed[i - 1] * (1 - alpha) + tracked[i] * alpha
+
+        return [int(round(x)) for x in smoothed]
     
     def add_hook(self, input_path: str, hook_text: str, output_path: str) -> float:
         """Add hook scene at the beginning with multi-line yellow text (Fajar Sadboy style)"""
@@ -3207,15 +3303,7 @@ Transcript:
         
         # Generate TTS audio
         try:
-            tts_kwargs = dict(
-                model=self.tts_model,
-                voice=self.tts_voice,
-                input=hook_text,
-                speed=1.0
-            )
-            # Groq Orpheus TTS does not support the speed parameter
-            if "groq.com" in str(self.tts_client.base_url):
-                tts_kwargs.pop("speed", None)
+            tts_kwargs = self._build_tts_kwargs(hook_text)
             tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
@@ -3553,9 +3641,10 @@ Transcript:
         """
         try:
             from caption_templates import (
-                get_template, render_ass_header, build_event_text, get_chunk_size
+                get_template, render_ass_header, build_event_text, get_chunk_size,
+                apply_resolved_font
             )
-            tpl = get_template(self.caption_template_name)
+            tpl = apply_resolved_font(get_template(self.caption_template_name))
             chunk_size = get_chunk_size(tpl, self.caption_chunk_size)
             ass_content = render_ass_header(tpl)
         except Exception:
@@ -3583,17 +3672,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Check if we have word-level timestamps
         if hasattr(transcript, 'words') and transcript.words:
             words = transcript.words
-            
-            for i in range(0, len(words), chunk_size):
+            n_words = len(words)
+
+            def _word_span(global_idx, current_word):
+                # Clamp an event's end to the NEXT word's start so consecutive
+                # events never overlap. Whisper word timestamps frequently
+                # overlap (word[i].end > word[i+1].start); two overlapping
+                # events on the same ASS layer render as stacked duplicate
+                # lines — the "two identical caption lines" bug.
+                start = current_word.start + time_offset
+                if global_idx + 1 < n_words:
+                    end = min(current_word.end, words[global_idx + 1].start) + time_offset
+                else:
+                    end = current_word.end + time_offset
+                if end <= start:
+                    end = start + 0.02
+                return start, end
+
+            for i in range(0, n_words, chunk_size):
                 chunk = words[i:i + chunk_size]
                 if not chunk:
                     continue
-                
+
                 if tpl is not None and tpl.get("per_word_event", True):
                     # Word-by-word events with active-word highlighting (template-driven)
                     for j, current_word in enumerate(chunk):
-                        word_start = current_word.start + time_offset
-                        word_end = current_word.end + time_offset
+                        word_start, word_end = _word_span(i + j, current_word)
                         raw_words = [w.word.strip() for w in chunk]
                         text = build_event_text(tpl, raw_words, j)
                         events.append({
@@ -3604,8 +3708,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     # Legacy word-by-word path (hardcoded highlight) when no template
                     for j, current_word in enumerate(chunk):
-                        word_start = current_word.start + time_offset
-                        word_end = current_word.end + time_offset
+                        word_start, word_end = _word_span(i + j, current_word)
                         text_parts = []
                         for k, w in enumerate(chunk):
                             word_text = w.word.strip().upper()
@@ -3621,9 +3724,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         # Fallback: use segment-level timestamps if no word timestamps
         elif hasattr(transcript, 'segments') and transcript.segments:
-            for segment in transcript.segments:
+            segments = transcript.segments
+            n_seg = len(segments)
+            for si, segment in enumerate(segments):
                 start = segment.get('start', 0) + time_offset
                 end = segment.get('end', 0) + time_offset
+                # Clamp to next segment start to avoid overlapping stacked lines
+                if si + 1 < n_seg:
+                    end = min(end, segments[si + 1].get('start', end) + time_offset)
+                if end <= start:
+                    end = start + 0.02
                 text = segment.get('text', '').strip()
                 if tpl is not None:
                     text = build_event_text(tpl, text.split(), -1)
@@ -3992,6 +4102,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ) as face_mesh:
             
             prev_lip_distances = {}
+            last_good_face_x = None  # Hold position when no face is detected
+            no_face_count = 0
             
             while True:
                 if self.is_cancelled():
@@ -4006,7 +4118,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 results = face_mesh.process(rgb_frame)
                 
-                best_face_x = orig_w / 2
+                # Default: hold the last known face position (NOT center) so a
+                # few undetected-face frames don't yank the crop away from the
+                # speaker. Center is only used before any face has been seen.
+                if last_good_face_x is not None:
+                    best_face_x = last_good_face_x
+                else:
+                    best_face_x = orig_w / 2
                 max_activity = 0
                 
                 if results.multi_face_landmarks:
@@ -4044,6 +4162,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         best_face = max(faces_data, key=lambda f: f['combined_score'])
                         best_face_x = best_face['x']
                         max_activity = best_face['activity']
+                        last_good_face_x = best_face_x
+                        no_face_count = 0
+                else:
+                    no_face_count += 1
+                    # After a long stretch with no face at all, allow re-centering
+                    if no_face_count > 60 and last_good_face_x is not None:
+                        best_face_x = orig_w / 2
                 
                 crop_x = int(best_face_x - crop_w / 2)
                 crop_x = max(0, min(crop_x, orig_w - crop_w))
@@ -4194,15 +4319,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Generate TTS audio (10% progress)
         progress_callback(0.1)
         try:
-            tts_kwargs = dict(
-                model=self.tts_model,
-                voice=self.tts_voice,
-                input=hook_text,
-                speed=1.0
-            )
-            # Groq Orpheus TTS does not support the speed parameter
-            if "groq.com" in str(self.tts_client.base_url):
-                tts_kwargs.pop("speed", None)
+            tts_kwargs = self._build_tts_kwargs(hook_text)
             tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
@@ -4277,25 +4394,57 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Create hook video in our temp directory
         hook_video = str(self.temp_dir / f"hook_{int(time.time() * 1000)}.mp4")
         
+        # Parse hook style + animation mode early (needed by both bg + overlay).
+        # Animation mode: ken_burns (slow zoom bg), pop (text pop-in + fade),
+        # or both. Empty / "none" = static (legacy).
+        style = self.hook_style_settings or {}
+        animation = (style.get("animation") or "ken_burns+pop").lower().strip()
+        use_ken_burns = ("ken" in animation) or ("zoom" in animation)
+        use_pop = "pop" in animation
+        
+        # Total output frames for the hook scene (used by zoompan animation)
+        total_frames = max(1, int(hook_duration * fps))
+        
         # Use a simpler approach: create static image with text, then combine with audio
         # This avoids complex FFmpeg filter escaping issues
         
-        # First, create a simple background video from first frame using GPU/CPU encoder
+        # First, create the hook background video.
+        # Modern mode: Ken Burns slow-zoom on the frozen opening frame.
+        # Legacy mode: static frozen frame loop.
         bg_video = str(self.temp_dir / f"hook_bg_{int(time.time() * 1000)}.mp4")
         
         encoder_args = self.get_video_encoder_args()
-        bg_cmd = [
-            self.ffmpeg_path, "-y",
-            "-i", input_path,
-            "-vf", f"trim=0:0.04,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB",
-            "-t", str(hook_duration),
-            *encoder_args,
-            "-r", str(fps),
-            "-s", f"{width}x{height}",
-            "-pix_fmt", "yuv420p",
-            "-an",
-            bg_video
-        ]
+        if use_ken_burns:
+            # Slow zoom-in toward center; clamp to 1.16x by the end.
+            bg_vf = (
+                f"trim=0:0.04,setpts=PTS-STARTPTS,"
+                f"zoompan=z='min(zoom+0.0009,1.16)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={total_frames}:s={width}x{height}:fps={fps}"
+            )
+            bg_cmd = [
+                self.ffmpeg_path, "-y",
+                "-i", input_path,
+                "-vf", bg_vf,
+                "-t", str(hook_duration),
+                *encoder_args,
+                "-pix_fmt", "yuv420p",
+                "-an",
+                bg_video
+            ]
+        else:
+            bg_cmd = [
+                self.ffmpeg_path, "-y",
+                "-i", input_path,
+                "-vf", f"trim=0:0.04,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB",
+                "-t", str(hook_duration),
+                *encoder_args,
+                "-r", str(fps),
+                "-s", f"{width}x{height}",
+                "-pix_fmt", "yuv420p",
+                "-an",
+                bg_video
+            ]
         
         self.log_ffmpeg_command(bg_cmd, "Create Hook Background")
         result = self._run_ffmpeg_subprocess(bg_cmd)
@@ -4310,7 +4459,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # === Render hook overlay using PIL (supports user-customized font, colors, corners) ===
         from PIL import Image, ImageDraw, ImageFont
 
-        style = self.hook_style_settings or {}
         font_size_frac = float(style.get("font_size", 0.054))
         font_color_hex = style.get("font_color", "#FFD700")
         bg_color_hex = style.get("bg_color", "#FFFFFF")
@@ -4411,15 +4559,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         overlay_img.save(overlay_png, "PNG")
         progress_callback(0.4)
 
-        # Composite overlay on the (frozen) background video in one FFmpeg pass
+        # Composite overlay on the (frozen/zoomed) background video in one FFmpeg pass.
+        # Modern mode: text overlay pops-in (scale overshoot → settle) + fades in.
         overlay_video = str(self.temp_dir / f"hook_overlay_video_{int(time.time() * 1000)}.mp4")
         encoder_args = self.get_video_encoder_args()
+        if use_pop:
+            # zoompan drives a continuous scale on the still overlay; `on` is the
+            # output frame index. exp() gives a quick overshoot that settles.
+            pop_k = max(1, int(fps * 0.13))  # ~0.13s time constant, in frames
+            overlay_filter = (
+                f"[1:v]zoompan=z='1+0.22*exp(-on/{pop_k})':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={total_frames}:s={width}x{height}:fps={fps},"
+                f"fade=t=in:st=0:d=0.28:alpha=1[ov];"
+                f"[0:v][ov]overlay=0:0[v]"
+            )
+        else:
+            overlay_filter = "[0:v][1:v]overlay=0:0[v]"
         overlay_cmd = [
             self.ffmpeg_path, "-y",
             "-i", bg_video,
             "-i", overlay_png,
-            "-filter_complex", "[0:v][1:v]overlay=0:0[v]",
+            "-filter_complex", overlay_filter,
             "-map", "[v]",
+            "-t", str(hook_duration),
             *encoder_args,
             "-pix_fmt", "yuv420p",
             "-an",
@@ -4935,6 +5098,61 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         return session_data
     
+    def find_highlights_only_with_whisper(self, url: str, num_clips: int = 5) -> dict:
+        """Phase 1 (no-subtitle path): Download full video, transcribe with Whisper,
+        then find highlights.
+
+        Used when the video has no subtitle available. The configured Caption Maker
+        (Whisper) provider is used to generate a transcript, which is then fed to the
+        Highlight Finder exactly like the subtitle path.
+
+        Returns:
+            dict: Same session_data format as find_highlights_only
+        """
+        from datetime import datetime
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_dir = self.output_dir / "sessions" / timestamp
+        session_dir.mkdir(parents=True, exist_ok=True)
+
+        # Session-specific temp dir (video will be downloaded here)
+        self.temp_dir = session_dir / "_temp"
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+
+        self.log(f"Session directory: {session_dir}")
+        self.log("[1/3] No subtitle found — using AI transcription (Whisper)...")
+
+        # Check Caption Maker (Whisper) is configured before the heavy download
+        cm_config = self.ai_providers.get("caption_maker", {})
+        if not cm_config.get("api_key"):
+            raise Exception(
+                "Caption Maker (Whisper) is not configured!\n\n"
+                "AI transcription needs the Caption Maker API.\n"
+                "Please set it up in:\n"
+                "Settings → AI API Settings → Caption Maker"
+            )
+        self.log(f"  Whisper model: {self.whisper_model}")
+
+        # Step 1: Download the full video (audio needed for transcription,
+        # video needed later for clip processing). subtitle_language is kept
+        # as the desired language code so it doubles as the Whisper language hint.
+        self.set_progress("Downloading video for AI transcription...", 0.1)
+        video_path, _srt_path, video_info = self.download_video(url)
+
+        self.channel_name = video_info.get("channel", "") if video_info else ""
+
+        if self.is_cancelled():
+            return None
+
+        if not video_path or not Path(video_path).exists():
+            raise Exception("Video download failed — cannot transcribe audio.")
+
+        # Steps 2 & 3: transcribe with Whisper + find highlights
+        self.log(f"  ✓ Video downloaded: {Path(video_path).name}")
+        return self.find_highlights_with_transcription(
+            video_path, video_info, num_clips, str(session_dir)
+        )
+    
     def fetch_video_info_only(self, url: str) -> dict:
         """Fetch video metadata only (no download, no subtitle).
         
@@ -5084,6 +5302,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Update temp_dir to session-specific temp
         self.temp_dir = session_dir / "_temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Restore channel name from saved session data (for credit watermark).
+        # This is a new core instance, so channel_name defaults to "" — without
+        # restoring it the credit step in process_clip would be silently skipped.
+        session_data_file = session_dir / "session_data.json"
+        if session_data_file.exists():
+            try:
+                with open(session_data_file, "r", encoding="utf-8") as f:
+                    saved_session = json.load(f)
+                saved_info = saved_session.get("video_info", {}) or {}
+                self.channel_name = (
+                    saved_info.get("channel")
+                    or saved_info.get("channel_name")
+                    or ""
+                )
+                self.log(f"  Channel name: {self.channel_name or '(none)'}")
+            except Exception as e:
+                self.log(f"  Warning: Could not read session data for channel name: {e}")
         
         # Process each selected clip
         total_clips = len(selected_highlights)

@@ -89,6 +89,33 @@ class ConfigManager:
                         "opacity": 0.7
                     }
                 
+                # Add default hook style settings if not exists (modern animation on)
+                if "hook_style" not in config:
+                    config["hook_style"] = {
+                        "animation": "ken_burns+pop",
+                        "font_size": 0.054,
+                        "font_color": "#FFD700",
+                        "bg_color": "#FFFFFF",
+                        "corner_radius": 0,
+                        "position_x": 0.5,
+                        "position_y": 0.333,
+                        "tts_speed": 1.0,
+                    }
+                else:
+                    # Backfill new sub-keys (e.g. animation) without overwriting user values
+                    hs_defaults = {
+                        "animation": "ken_burns+pop",
+                        "font_size": 0.054,
+                        "font_color": "#FFD700",
+                        "bg_color": "#FFFFFF",
+                        "corner_radius": 0,
+                        "position_x": 0.5,
+                        "position_y": 0.333,
+                        "tts_speed": 1.0,
+                    }
+                    for k, v in hs_defaults.items():
+                        config["hook_style"].setdefault(k, v)
+                
                 # Add default advanced-tools settings if not exists
                 if "advanced_tools" not in config:
                     config["advanced_tools"] = self._get_default_advanced_tools()
@@ -101,7 +128,25 @@ class ConfigManager:
                         if isinstance(v, dict):
                             merged[k] = {**v, **merged.get(k, {})}
                     config["advanced_tools"] = merged
-                
+
+                # Add default auto-seo settings if not exists (enabled by default)
+                if "auto_seo" not in config:
+                    config["auto_seo"] = {
+                        "enabled": True,
+                        "research_trending_tags": True,
+                        "platform": "youtube",
+                        "max_tags": 12,
+                    }
+                else:
+                    seo_defaults = {
+                        "enabled": True,
+                        "research_trending_tags": True,
+                        "platform": "youtube",
+                        "max_tags": 12,
+                    }
+                    for k, v in seo_defaults.items():
+                        config["auto_seo"].setdefault(k, v)
+
                 return config
         
         # Default config with system prompt
@@ -145,6 +190,22 @@ class ConfigManager:
                 "size": 0.03,
                 "opacity": 0.7
             },
+            "hook_style": {
+                "animation": "ken_burns+pop",
+                "font_size": 0.054,
+                "font_color": "#FFD700",
+                "bg_color": "#FFFFFF",
+                "corner_radius": 0,
+                "position_x": 0.5,
+                "position_y": 0.333,
+                "tts_speed": 1.3,
+            },
+            "auto_seo": {
+                "enabled": True,
+                "research_trending_tags": True,
+                "platform": "youtube",
+                "max_tags": 12,
+            },
             "advanced_tools": self._get_default_advanced_tools()
         }
         self.save_config(config)
@@ -182,7 +243,7 @@ class ConfigManager:
             "viral_ranking": {
                 "enabled": True,
                 "prefer_high_score": True,
-                "ideal_duration": 90.0
+                "ideal_duration": 45.0
             },
             "hashtag_research": {
                 "enabled": True,

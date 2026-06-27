@@ -14,24 +14,24 @@ class HookMakerSettingsPage(BaseProviderSettingsPage):
     # pre-seeded with common TTS models so custom API providers are supported.
     FIXED_MODELS = None
     USE_MANUAL_INPUT = False
-    DEFAULT_MODEL = "canopylabs/orpheus-v1-english"
-    SUGGESTED_MODELS = ["canopylabs/orpheus-v1-english", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+    DEFAULT_MODEL = "gpt-4o-mini-tts"
+    SUGGESTED_MODELS = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd", "canopylabs/orpheus-v1-english"]
     # Hook Maker supports a configurable Voice
     SHOW_VOICE_FIELD = True
-    DEFAULT_VOICE = "tara"
+    DEFAULT_VOICE = "nova"
     # Per-provider model presets
     PROVIDER_MODEL_PRESETS = {
         "groq": ["canopylabs/orpheus-v1-english", "canopylabs/orpheus-arabic-saudi"],
-        "openai": ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
-        "ytclip": ["tts-1", "tts-1-hd"],
-        "custom": ["canopylabs/orpheus-v1-english", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"],
+        "openai": ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+        "ytclip": ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+        "custom": ["gpt-4o-mini-tts", "tts-1", "tts-1-hd", "canopylabs/orpheus-v1-english"],
     }
     # Per-provider voice presets
     PROVIDER_VOICE_PRESETS = {
         "groq": "tara",
         "openai": "nova",
         "ytclip": "nova",
-        "custom": "tara",
+        "custom": "nova",
     }
     
     def __init__(self, parent, config, on_save_callback, on_back_callback):
@@ -53,7 +53,8 @@ class HookMakerSettingsPage(BaseProviderSettingsPage):
         ctk.CTkLabel(info_frame, text="🎤 About Hook Maker", 
             font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w", padx=12, pady=(10, 5))
         ctk.CTkLabel(info_frame, 
-            text="Uses TTS (Text-to-Speech) API to generate engaging\nhook audio for the beginning of your clips.", 
+            text="Uses TTS (Text-to-Speech) API to generate engaging\nhook audio for the beginning of your clips.\n\n"
+                 "💡 For Indonesian accent: use gpt-4o-mini-tts\n(multilingual). tts-1/tts-1-hd only speak English.", 
             font=ctk.CTkFont(size=10), text_color="gray", justify="left").pack(anchor="w", padx=12, pady=(0, 10))
         
         # Call parent to create standard fields

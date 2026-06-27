@@ -125,7 +125,7 @@ class BatchProcessor:
         self,
         videos: List[Dict[str, Any]],
         num_clips_per_video: int = 3,
-        avg_clip_seconds: float = 90.0,
+        avg_clip_seconds: float = 45.0,
         cost_per_clip_usd: float = 0.05,
         seconds_per_minute_proc: float = 45.0,
     ) -> Dict[str, Any]:

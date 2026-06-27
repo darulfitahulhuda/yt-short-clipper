@@ -170,6 +170,11 @@ class ResultsPage(ctk.CTkFrame):
             fg_color="#c4302b", hover_color="#ff0000",
             command=lambda c=clip: self.upload_to_youtube(c))
         upload_btn.pack(side="left", padx=2)
+        
+        # Credit editor button
+        ctk.CTkButton(btn_frame, text="🏷️ Credit", width=60, height=30, 
+            fg_color="#16a085", hover_color="#1abc9c",
+            command=lambda c=clip: self.edit_credit(c)).pack(side="left", padx=2)
     
     def upload_to_youtube(self, clip: dict):
         """Open YouTube upload dialog for a clip"""
@@ -199,6 +204,14 @@ class ResultsPage(ctk.CTkFrame):
             messagebox.showerror("Error", "YouTube upload module not available.\nInstall: pip install google-api-python-client google-auth-oauthlib")
         except Exception as e:
             messagebox.showerror("Error", f"Upload error: {str(e)}")
+    
+    def edit_credit(self, clip: dict):
+        """Open the manual credit editor for a finished clip"""
+        try:
+            from dialogs.credit_editor import CreditEditorDialog
+            CreditEditorDialog(self, clip, self.config)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open credit editor:\n{str(e)}")
     
     def upload_to_repliz(self, clip: dict):
         """Open Repliz upload dialog for a clip"""
