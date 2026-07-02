@@ -1226,9 +1226,14 @@ class YTShortClipperApp(ctk.CTk):
         """Push advanced-tools config (viral ranking, caption template, etc.) onto a core instance."""
         tools = self.config.get("advanced_tools", {})
         viral = tools.get("viral_ranking", {})
+        clip_dur = self.config.get("clip_duration", {})
         try:
             core._viral_prefer_high = bool(viral.get("prefer_high_score", True))
-            core._viral_ideal_duration = float(viral.get("ideal_duration", 45.0))
+            core._viral_ideal_duration = float(
+                clip_dur.get("ideal", viral.get("ideal_duration", 45.0))
+            )
+            core._min_clip_duration = float(clip_dur.get("min", 30.0))
+            core._max_clip_duration = float(clip_dur.get("max", 100.0))
         except Exception:
             pass
         # Caption template (Content-Quality Feature #8)

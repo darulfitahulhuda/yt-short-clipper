@@ -2,8 +2,27 @@
 Clipping page for video clipping workflow
 """
 
+import re
 import customtkinter as ctk
 from utils.logger import get_error_log_path
+
+# Canonical clip processing pipeline, in execution order.
+# (step_id, icon, display label, [status keywords])
+CLIPPING_STEPS = [
+    ("download",  "⬇️", "Downloading section",    ["downloading video section", "downloading section"]),
+    ("cut",       "✂️", "Cutting & re-encoding",   ["cutting video", "re-encoding video", "re-encoding pre-cut"]),
+    ("portrait",  "📱", "Portrait (9:16)",         ["converting to portrait"]),
+    ("hook",      "🎤", "Adding hook",             ["adding hook"]),
+    ("captions",  "💬", "Adding captions",         ["adding captions"]),
+    ("watermark", "💧", "Adding watermark",        ["adding watermark"]),
+]
+
+# State colors
+_STEP_COLORS = {
+    "pending": {"fg": "#6b6b6b", "indicator": "○", "weight": "normal"},
+    "active":  {"fg": "#3b82f6", "indicator": "●", "weight": "bold"},
+    "done":    {"fg": "#27ae60", "indicator": "✓", "weight": "normal"},
+}
 
 
 class ClippingPage(ctk.CTkFrame):
@@ -71,6 +90,42 @@ class ClippingPage(ctk.CTkFrame):
             font=ctk.CTkFont(size=11), text_color="gray")
         self.progress_text.pack(anchor="w")
         
+        # Processing steps section (per-clip pipeline tracker)
+        steps_outer = ctk.CTkFrame(main, fg_color=("gray90", "gray17"))
+        steps_outer.pack(fill="x", padx=15, pady=(0, 15))
+        
+        ctk.CTkLabel(steps_outer, text="Processing Steps", 
+            font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=15, pady=(12, 6))
+        
+        self.steps_frame = ctk.CTkFrame(steps_outer, fg_color="transparent")
+        self.steps_frame.pack(fill="x", padx=10, pady=(0, 10))
+        
+        self.step_rows = {}
+        for sid, icon, label, _ in CLIPPING_STEPS:
+            row = ctk.CTkFrame(self.steps_frame, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            
+            indicator = ctk.CTkLabel(row, text="○", width=22,
+                font=ctk.CTkFont(size=14), text_color=_STEP_COLORS["pending"]["fg"])
+            indicator.pack(side="left", padx=(6, 4))
+            
+            name_lbl = ctk.CTkLabel(row, text=f"{icon}  {label}", anchor="w",
+                font=ctk.CTkFont(size=12), text_color=_STEP_COLORS["pending"]["fg"])
+            name_lbl.pack(side="left", fill="x", expand=True)
+            
+            pct_lbl = ctk.CTkLabel(row, text="", width=52, anchor="e",
+                font=ctk.CTkFont(size=11), text_color="#9aa0a6")
+            pct_lbl.pack(side="right", padx=(6, 8))
+            
+            self.step_rows[sid] = {
+                "indicator": indicator,
+                "name": name_lbl,
+                "pct": pct_lbl,
+            }
+        
+        self._active_clip_idx = 0
+        self._set_all_steps_state("pending")
+        
         # Current status
         self.status_frame = ctk.CTkFrame(main)
         self.status_frame.pack(fill="x", padx=15, pady=(0, 15))
@@ -122,6 +177,71 @@ class ClippingPage(ctk.CTkFrame):
         self.back_btn.configure(state="disabled")
         self.results_btn.configure(state="disabled")
         self.seo_btn.configure(state="disabled")
+        self._active_clip_idx = 0
+        self._set_all_steps_state("pending")
+    
+    # ----- Step tracker -----
+    def _set_step_state(self, sid: str, state: str, pct=None):
+        row = self.step_rows.get(sid)
+        if not row:
+            return
+        col = _STEP_COLORS.get(state, _STEP_COLORS["pending"])
+        row["indicator"].configure(text=col["indicator"], text_color=col["fg"])
+        row["name"].configure(text_color=col["fg"],
+            font=ctk.CTkFont(size=12, weight=col["weight"]))
+        row["pct"].configure(text=f"{pct}%" if (state == "active" and pct is not None) else "")
+    
+    def _set_all_steps_state(self, state: str):
+        for sid, *_ in CLIPPING_STEPS:
+            self._set_step_state(sid, state)
+    
+    def _set_active_step(self, matched_id: str, pct=None):
+        """Mark all steps before matched as done, matched active, after pending."""
+        found = False
+        for sid, *_ in CLIPPING_STEPS:
+            if sid == matched_id:
+                self._set_step_state(sid, "active", pct)
+                found = True
+            elif not found:
+                self._set_step_state(sid, "done")
+            else:
+                self._set_step_state(sid, "pending")
+    
+    def _finalize_steps(self):
+        self._set_all_steps_state("done")
+    
+    def _update_steps_from_status(self, status: str):
+        if not status:
+            return
+        lower = status.lower()
+        
+        # Detect clip index → reset on new clip
+        m = re.search(r"clip\s+(\d+)\s*/\s*\d+\s*:", lower)
+        if m:
+            idx = int(m.group(1))
+            if idx != self._active_clip_idx:
+                self._active_clip_idx = idx
+                self._set_all_steps_state("pending")
+        
+        # Extract percentage
+        pct = None
+        pm = re.search(r"\((\d+)%\)", status)
+        if pm:
+            pct = int(pm.group(1))
+        
+        # Match a pipeline step
+        matched_id = None
+        for sid, _icon, _label, kws in CLIPPING_STEPS:
+            if any(kw in lower for kw in kws):
+                matched_id = sid
+                break
+        if matched_id:
+            self._set_active_step(matched_id, pct)
+            return
+        
+        # Completion cues
+        if "cleaning up" in lower or "complete" in lower or "all clips" in lower:
+            self._finalize_steps()
     
     def update_progress(self, current: int, total: int, clip_title: str = ""):
         """Update progress bar and text"""
@@ -137,10 +257,12 @@ class ClippingPage(ctk.CTkFrame):
     def update_status(self, msg: str):
         """Update status label"""
         self.status_label.configure(text=msg)
+        self._update_steps_from_status(msg)
     
     def on_complete(self):
         """Called when clipping completes successfully"""
         self.status_label.configure(text="✅ All clips created successfully!")
+        self._finalize_steps()
         self.cancel_btn.configure(state="disabled")
         self.open_btn.configure(state="normal")
         self.back_btn.configure(state="normal")

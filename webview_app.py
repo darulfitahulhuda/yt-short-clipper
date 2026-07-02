@@ -151,6 +151,14 @@ class WebAPI:
             log_callback=log_cb,
             progress_callback=lambda s, p=None: progress_cb(p if p is not None else 0.0),
         )
+        # Push configurable clip-duration bounds (env/config override) onto the core.
+        clip_dur = cfg.get("clip_duration", {})
+        try:
+            core._min_clip_duration = float(clip_dur.get("min", 30.0))
+            core._max_clip_duration = float(clip_dur.get("max", 100.0))
+            core._viral_ideal_duration = float(clip_dur.get("ideal", 45.0))
+        except Exception:
+            pass
         try:
             self.status = "running"
             self.progress = 0.0

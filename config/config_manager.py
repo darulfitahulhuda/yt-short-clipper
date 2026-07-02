@@ -14,6 +14,14 @@ class ConfigManager:
         self.config_file = config_file
         self.output_dir = output_dir
         self.config = self.load()
+        # Apply .env overrides (highest priority). Done after load() so env
+        # values win over both the file and the defaults, but are NOT persisted
+        # back to config.json (the .env file remains the single source of truth).
+        try:
+            from utils.env_loader import apply_env_overrides
+            apply_env_overrides(self.config)
+        except Exception:
+            pass
     
     def load(self):
         """Load configuration from file"""
@@ -147,6 +155,18 @@ class ConfigManager:
                     for k, v in seo_defaults.items():
                         config["auto_seo"].setdefault(k, v)
 
+                # Add default clip duration settings if not exists
+                if "clip_duration" not in config:
+                    config["clip_duration"] = {
+                        "min": 30.0,
+                        "max": 100.0,
+                        "ideal": 45.0,
+                    }
+                else:
+                    cd_defaults = {"min": 30.0, "max": 100.0, "ideal": 45.0}
+                    for k, v in cd_defaults.items():
+                        config["clip_duration"].setdefault(k, v)
+
                 return config
         
         # Default config with system prompt
@@ -206,7 +226,12 @@ class ConfigManager:
                 "platform": "youtube",
                 "max_tags": 12,
             },
-            "advanced_tools": self._get_default_advanced_tools()
+            "advanced_tools": self._get_default_advanced_tools(),
+            "clip_duration": {
+                "min": 30.0,
+                "max": 100.0,
+                "ideal": 45.0,
+            },
         }
         self.save_config(config)
         return config

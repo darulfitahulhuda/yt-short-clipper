@@ -77,6 +77,7 @@ class SettingsPage(ctk.CTkFrame):
         self._create_setting_card(cards_frame, 1, 2, "💬", "Caption Style", "Caption presets & animation", "caption_style")
         self._create_setting_card(cards_frame, 1, 3, "🎬", "Repliz", "Repliz integration", "repliz")
         self._create_setting_card(cards_frame, 2, 3, "📺", "YouTube API", "YouTube OAuth", "youtube_api")
+        self._create_setting_card(cards_frame, 2, 2, "📘", "Facebook API", "Facebook Reels OAuth", "facebook_api")
 
         # Row 3: About, Auto SEO
         self._create_setting_card(cards_frame, 2, 0, "ℹ️", "About", "App info & updates", "about")
@@ -152,6 +153,9 @@ class SettingsPage(ctk.CTkFrame):
         elif page_key == "youtube_api":
             from pages.settings.youtube_api_settings import YouTubeAPISettingsSubPage
             YouTubeAPISettingsSubPage(self.container, self.config, self._on_settings_saved, self.create_main_page)
+        elif page_key == "facebook_api":
+            from pages.settings.facebook_api_settings import FacebookAPISettingsSubPage
+            FacebookAPISettingsSubPage(self.container, self.config, self._on_settings_saved, self.create_main_page)
         elif page_key == "about":
             from pages.settings.about_settings import AboutSettingsSubPage
             AboutSettingsSubPage(self.container, self.config, self.check_update, self.create_main_page)

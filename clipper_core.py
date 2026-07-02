@@ -380,6 +380,63 @@ class AutoClipperCore:
         self.log(f"  🎬 {description} Command:")
         self.log(f"     {cmd_str}")
     
+    class _LosslessWriter:
+        """Drop-in replacement for cv2.VideoWriter that pipes raw frames to
+        FFmpeg with a lossless codec (ffv1 in matroska).
+
+        cv2.VideoWriter's 'mp4v' fourcc uses the old MPEG-4 Part 2 codec with
+        no quality control — it destroys detail before the merge re-encode,
+        compounding quality loss across the pipeline. This writer captures
+        frames losslessly so the subsequent FFmpeg encode starts from pristine
+        pixels.
+        """
+        def __init__(self, owner, path: str, fps: float, size: tuple):
+            self.owner = owner
+            self.path = path
+            self.w, self.h = size
+            cmd = [
+                owner.ffmpeg_path, "-y",
+                "-f", "rawvideo",
+                "-pix_fmt", "bgr24",
+                "-s", f"{self.w}x{self.h}",
+                "-r", str(fps),
+                "-i", "-",
+                "-c:v", "ffv1",        # lossless
+                "-level", "3",
+                "-coder", "1",
+                "-context", "1",
+                "-g", "1",              # intra-only for seekability
+                str(path),
+            ]
+            self.proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+
+        def isOpened(self) -> bool:
+            return self.proc and self.proc.poll() is None and self.proc.stdin is not None
+
+        def write(self, frame):
+            if frame.shape[1] != self.w or frame.shape[0] != self.h:
+                import cv2
+                frame = cv2.resize(frame, (self.w, self.h), interpolation=cv2.INTER_LANCZOS4)
+            try:
+                self.proc.stdin.write(frame.tobytes())
+            except (BrokenPipeError, ValueError):
+                pass
+
+        def release(self):
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=30)
+            except Exception:
+                self.proc.kill()
+
     def _find_system_font_bold(self) -> str:
         """Find a bold system font across platforms"""
         if sys.platform == "win32":
@@ -1695,8 +1752,25 @@ Transcript:
         
         return str(srt_path) if srt_path else None, video_info
     
+    def _probe_duration(self, path: str) -> float:
+        """Probe the duration (seconds) of a media file via ffprobe/ffmpeg. Returns 0 on failure."""
+        try:
+            result = subprocess.run(
+                [self.ffmpeg_path, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                capture_output=True, text=True, timeout=60, creationflags=SUBPROCESS_FLAGS
+            )
+            out = (result.stdout or "").strip()
+            return float(out) if out else 0.0
+        except Exception as e:
+            self.log(f"  Warning: could not probe duration: {e}")
+            return 0.0
+
     def download_video_section(self, url: str, start_time: str, end_time: str, output_path: str) -> str:
         """Download a specific section of a video using yt-dlp --download-sections.
+        
+        Downloads with retry + duration verification so a network-interrupted
+        (truncated) download never silently produces a short clip.
         
         Args:
             url: YouTube video URL
@@ -1710,13 +1784,50 @@ Transcript:
         # Normalize timestamps (replace comma with dot for yt-dlp)
         start_clean = start_time.replace(",", ".")
         end_clean = end_time.replace(",", ".")
-        
+        expected_seconds = self.parse_timestamp(end_clean) - self.parse_timestamp(start_clean)
+
         use_module = YTDLP_MODULE_AVAILABLE and self.ytdlp_path == "yt_dlp_module"
-        
-        if use_module:
-            return self._download_section_module(url, start_clean, end_clean, output_path)
-        else:
-            return self._download_section_subprocess(url, start_clean, end_clean, output_path)
+
+        last_error = None
+        # Allow one retry: truncated sections usually recover on a second attempt.
+        for attempt in (1, 2):
+            try:
+                if use_module:
+                    path = self._download_section_module(url, start_clean, end_clean, output_path)
+                else:
+                    path = self._download_section_subprocess(url, start_clean, end_clean, output_path)
+            except Exception as e:
+                last_error = e
+                self.log(f"  ✗ Attempt {attempt}/2 failed: {str(e)[:150]}")
+                if attempt == 2:
+                    raise
+                continue
+
+            # Verify the section is not truncated before returning it.
+            actual = self._probe_duration(path)
+            if expected_seconds > 0 and actual > 0 and actual < expected_seconds * 0.85:
+                self.log(f"  ⚠ Truncated section: got {actual:.1f}s, expected ~{expected_seconds:.1f}s (attempt {attempt}/2)")
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                last_error = Exception(
+                    f"Truncated download ({actual:.1f}s < expected ~{expected_seconds:.1f}s)"
+                )
+                if attempt == 2:
+                    raise Exception(
+                        f"Video section download is truncated after retry: got {actual:.1f}s, "
+                        f"expected ~{expected_seconds:.1f}s.\n"
+                        "The download was likely interrupted (slow/throttled connection). "
+                        "Please check your connection and try again."
+                    )
+                continue
+
+            if actual > 0:
+                self.log(f"  ✓ Section verified: {actual:.1f}s (expected ~{expected_seconds:.1f}s)")
+            return path
+
+        raise last_error if last_error else Exception("Failed to download video section")
     
     def _download_section_module(self, url: str, start_time: str, end_time: str, output_path: str) -> str:
         """Download video section using yt-dlp Python module"""
@@ -1764,7 +1875,12 @@ Transcript:
                 self.parse_timestamp(start_time),
                 self.parse_timestamp(end_time)
             )]),
-            'force_keyframes_at_cuts': True,
+            # NOTE: force_keyframes_at_cuts removed. When enabled, yt-dlp pipes the
+            # REMOTE stream straight into ffmpeg for a real-time AV1/VP9 -> H.264
+            # re-encode. On a throttled connection ffmpeg hits EOF early and writes
+            # a valid-but-short mp4, producing clips that are far shorter than
+            # expected. Without it, yt-dlp downloads the section fragments to disk
+            # first (retry-friendly) and only snaps cut edges to keyframes.
         }
         
         # Add Deno JS runtime
@@ -1836,7 +1952,8 @@ Transcript:
             "-f", format_selector,
             "--format-sort", "res,br",
             "--download-sections", section_str,
-            "--force-keyframes-at-cuts",
+            # NOTE: --force-keyframes-at-cuts removed (see module version comment).
+            # It triggered a real-time remote re-encode that truncated on slow links.
             "--merge-output-format", "mp4",
             "-o", output_path,
         ]
@@ -2442,7 +2559,9 @@ Transcript:
             self.log(f"\n💡 Error position: line {e.lineno}, column {e.colno}")
             raise Exception(f"Failed to parse GPT response as JSON: {e}\n\nFull response logged above.")
         
-        # Filter by duration (min 30s, max 70s; ideal ≤60s)
+        # Filter by duration (configurable via config/env; default min 30s, max 100s)
+        min_duration = float(getattr(self, "_min_clip_duration", 30.0))
+        max_duration = float(getattr(self, "_max_clip_duration", 100.0))
         valid = []
         for h in highlights:
             # Fallback: convert "reason" to "description" if exists
@@ -2463,15 +2582,14 @@ Transcript:
                 h["description"] = h.get("title", "No description")
                 self.log(f"  ⚠ Missing description for '{h.get('title', 'Unknown')}', using title")
             
-            if 30 <= duration <= 100:
+            if min_duration <= duration <= max_duration:
                 valid.append(h)
                 virality = h.get("virality_score", 5)
-                over_flag = " (over 60s)" if duration > 60 else ""
-                self.log(f"  ✓ {h['title']} ({duration:.0f}s) [🔥 {virality}/10]{over_flag}")
-            elif duration > 100:
-                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long (>100s), skipped")
-            elif duration < 30:
-                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too short (<30s), skipped")
+                self.log(f"  ✓ {h['title']} ({duration:.0f}s) [🔥 {virality}/10]")
+            elif duration > max_duration:
+                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too long (>{max_duration:.0f}s), skipped")
+            elif duration < min_duration:
+                self.log(f"  ✗ {h['title']} ({duration:.0f}s) - Too short (<{min_duration:.0f}s), skipped")
             
             if len(valid) >= num_clips:
                 break
@@ -2479,7 +2597,7 @@ Transcript:
         # If we don't have enough valid clips, warn user
         if len(valid) < num_clips:
             self.log(f"\n⚠️ WARNING: Only found {len(valid)} valid clips out of {num_clips} requested!")
-            self.log(f"   AI returned many segments outside the 30–100s window.")
+            self.log(f"   AI returned many segments outside the {min_duration:.0f}–{max_duration:.0f}s window.")
             self.log(f"   Consider using a better AI model or adjusting the prompt.")
         
         # High-Impact Feature #2: Viral Scoring & Ranking — sort best-first
@@ -2878,10 +2996,9 @@ Transcript:
         
         # Second pass: create video
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        temp_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
+        temp_video = tempfile.NamedTemporaryFile(suffix='.mkv', delete=False).name
         
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(temp_video, fourcc, fps, (out_w, out_h))
+        out = self._LosslessWriter(self, temp_video, fps, (out_w, out_h))
         
         frame_idx = 0
         while True:
@@ -3003,119 +3120,34 @@ Transcript:
         switch_threshold = self.mediapipe_settings.get("switch_threshold", 0.3)
         min_shot_duration = self.mediapipe_settings.get("min_shot_duration", 90)
         center_weight = self.mediapipe_settings.get("center_weight", 0.3)
-        
-        # First pass: analyze frames with MediaPipe
-        self.log("  Pass 1: Analyzing lip movements...")
-        crop_positions = []
-        face_activities = []  # Store activity scores per frame
-        
-        with self.mp_face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=3,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        ) as face_mesh:
-            
-            frame_count = 0
-            prev_lip_distances = {}  # Track previous lip distances per face
-            last_good_face_x = None  # Hold position when no face is detected
-            no_face_count = 0
-            
-            while True:
-                if self.is_cancelled():
-                    cap.release()
-                    raise Exception("Cancelled by user")
-                
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                
-                # Convert to RGB for MediaPipe
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = face_mesh.process(rgb_frame)
-                
-                # Default: hold the last known face position (NOT center) so a
-                # few undetected-face frames don't yank the crop away from the
-                # speaker. Center is only used before any face has been seen.
-                if last_good_face_x is not None:
-                    best_face_x = last_good_face_x
-                else:
-                    best_face_x = orig_w / 2  # Default to center
-                max_activity = 0
-                
-                if results.multi_face_landmarks:
-                    faces_data = []
-                    
-                    for face_id, face_landmarks in enumerate(results.multi_face_landmarks):
-                        # Calculate lip activity
-                        activity = self._calculate_lip_activity(
-                            face_landmarks, 
-                            orig_w, 
-                            orig_h,
-                            prev_lip_distances.get(face_id, None)
-                        )
-                        
-                        # Get face center position
-                        face_x = face_landmarks.landmark[1].x * orig_w  # Nose tip
-                        
-                        # Calculate combined score (activity + center position)
-                        center_score = 1.0 - abs(face_x - orig_w / 2) / (orig_w / 2)
-                        combined_score = (activity * (1 - center_weight)) + (center_score * center_weight)
-                        
-                        faces_data.append({
-                            'x': face_x,
-                            'activity': activity,
-                            'combined_score': combined_score
-                        })
-                        
-                        # Update previous lip distance
-                        upper_lip = face_landmarks.landmark[13]  # Upper lip center
-                        lower_lip = face_landmarks.landmark[14]  # Lower lip center
-                        lip_distance = abs(upper_lip.y - lower_lip.y)
-                        prev_lip_distances[face_id] = lip_distance
-                    
-                    # Select face with highest combined score
-                    if faces_data:
-                        best_face = max(faces_data, key=lambda f: f['combined_score'])
-                        best_face_x = best_face['x']
-                        max_activity = best_face['activity']
-                        last_good_face_x = best_face_x
-                        no_face_count = 0
-                else:
-                    no_face_count += 1
-                    # After a long stretch with no face at all, allow re-centering
-                    if no_face_count > 60 and last_good_face_x is not None:
-                        best_face_x = orig_w / 2
-                
-                # Calculate crop position
-                crop_x = int(best_face_x - crop_w / 2)
-                crop_x = max(0, min(crop_x, orig_w - crop_w))
-                crop_positions.append(crop_x)
-                face_activities.append(max_activity)
-                
-                frame_count += 1
-                
-                if frame_count % 30 == 0:
-                    self.log(f"    Analyzed {frame_count}/{total_frames} frames...")
-        
-        self.log(f"  Analyzed {frame_count} frames with MediaPipe")
-        
+
+        # Audio envelope: the ground-truth "someone is talking" signal used to
+        # gate lip-movement scores and drive speaker switches.
+        audio_env = self._extract_audio_envelope(input_path, total_frames, fps)
+
+        # First pass: analyze frames with MediaPipe (shared audio-gated helper)
+        self.log("  Pass 1: Analyzing lip movements + audio activity...")
+        crop_positions, face_activities = self._mediapipe_analyze_pass1(
+            cap, orig_w, orig_h, total_frames, crop_w, center_weight, audio_env
+        )
+
+        self.log(f"  Analyzed {len(crop_positions)} frames with MediaPipe")
+
         # Stabilize positions with shot-based switching
         crop_positions = self._stabilize_positions_with_activity(
-            crop_positions, 
+            crop_positions,
             face_activities,
             min_shot_duration,
-            switch_threshold
+            switch_threshold,
+            audio_env,
         )
         
         # Second pass: create video
         self.log("  Pass 2: Creating portrait video...")
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        temp_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
+        temp_video = tempfile.NamedTemporaryFile(suffix='.mkv', delete=False).name
         
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(temp_video, fourcc, fps, (out_w, out_h))
+        out = self._LosslessWriter(self, temp_video, fps, (out_w, out_h))
         
         if not out.isOpened():
             cap.release()
@@ -3175,58 +3207,323 @@ Transcript:
         except:
             pass
     
-    def _calculate_lip_activity(self, face_landmarks, frame_width, frame_height, prev_lip_distance=None):
-        """Calculate lip movement activity score"""
-        
-        # Key lip landmarks (MediaPipe Face Mesh indices)
-        # Upper lip: 13, Lower lip: 14
+    def _extract_audio_envelope(self, input_path: str, total_frames: int, fps: float) -> list:
+        """Extract a per-video-frame audio energy envelope.
+
+        Returns a list of length ``total_frames`` of normalized RMS energy in
+        [0, 1], aligned to video timestamps. This is the ground-truth signal for
+        "someone is talking right now": lip movement alone is noisy (a face can
+        move its mouth while silent, or yawn), but audio energy + lip movement
+        together pinpoint the active speaker reliably.
+
+        Falls back to an all-ones envelope if audio extraction fails, so the
+        pipeline degrades gracefully to lip-only detection.
+        """
+        if total_frames <= 0 or fps <= 0:
+            return [1.0] * max(total_frames, 1)
+
+        try:
+            wav_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False).name
+            cmd = [
+                self.ffmpeg_path, "-y",
+                "-i", input_path,
+                "-vn",
+                "-acodec", "pcm_s16le",
+                "-ar", "16000",
+                "-ac", "1",
+                wav_file,
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    creationflags=SUBPROCESS_FLAGS)
+            if result.returncode != 0 or not os.path.exists(wav_file):
+                if os.path.exists(wav_file):
+                    try:
+                        os.unlink(wav_file)
+                    except OSError:
+                        pass
+                self.log("  [FaceTrack] Audio envelope unavailable (no audio), using lip-only detection")
+                return [1.0] * total_frames
+
+            # Read raw PCM samples without external deps (numpy handles the rest)
+            with open(wav_file, "rb") as f:
+                f.read(44)  # skip 44-byte WAV header
+                raw = f.read()
+            try:
+                os.unlink(wav_file)
+            except OSError:
+                pass
+
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size == 0:
+                self.log("  [FaceTrack] Empty audio, using lip-only detection")
+                return [1.0] * total_frames
+
+            sample_rate = 16000
+            samples_per_frame = sample_rate / fps
+            envelope = []
+            for i in range(total_frames):
+                start = int(i * samples_per_frame)
+                end = int((i + 1) * samples_per_frame)
+                chunk = samples[start:end]
+                if chunk.size == 0:
+                    envelope.append(envelope[-1] if envelope else 0.0)
+                else:
+                    rms = float(np.sqrt(np.mean(chunk ** 2)))
+                    envelope.append(rms)
+
+            # Normalize to [0, 1] against a robust high percentile so a single
+            # loud spike doesn't compress everything else into near-zero.
+            arr = np.array(envelope)
+            floor = float(np.percentile(arr, 30))
+            ceil = float(np.percentile(arr, 95))
+            span = ceil - floor
+            if span < 1e-5:
+                normalized = np.ones_like(arr)
+            else:
+                normalized = np.clip((arr - floor) / span, 0.0, 1.0)
+
+            # Temporal smoothing to avoid per-frame energy spikes flickering.
+            kernel = max(3, int(fps * 0.15))  # ~150ms window
+            if kernel > 1 and normalized.size >= kernel:
+                kernel = np.ones(kernel) / kernel
+                normalized = np.convolve(normalized, kernel, mode="same")
+
+            self.log(f"  [FaceTrack] Audio envelope ready: {total_frames} frames, "
+                     f"mean energy {float(np.mean(normalized)):.2f}")
+            return [min(1.0, max(0.0, float(v))) for v in normalized]
+        except Exception as e:
+            self.log(f"  [FaceTrack] Audio envelope failed ({e}), using lip-only detection")
+            return [1.0] * total_frames
+
+    def _calculate_lip_activity(self, face_landmarks, frame_width, frame_height, prev_state=None):
+        """Movement-dominant lip-activity score.
+
+        Returns ``(score, state)`` where ``state`` carries the feature vector to
+        compare against on the next frame.
+
+        Previous implementation scored ``static_mouth_shape * 0.4 + tiny_delta * 0.6``.
+        Because the static aspect-ratio term dominated (a naturally open mouth
+        scored high even when silent) while the real talking signal (``delta``)
+        was numerically tiny, the "active speaker" was often just the person
+        whose mouth hung open. This rewrite:
+          * builds a multi-landmark feature each frame (lip height + corner
+            vertical/horizontal position + inner-mouth openness),
+          * scores only the CHANGE of that feature vs the previous frame
+            (actual talking motion), scaled to a comparable range,
+          * keeps a tiny static term just so a held-open mouth isn't zero.
+        """
+        # Landmarks: 13/14 outer upper/lower lip center; 0/17/13/14 vertical;
+        # 61/291 mouth corners; 78/191 inner lip for finer openness.
         upper_lip = face_landmarks.landmark[13]
         lower_lip = face_landmarks.landmark[14]
-        
-        # Mouth corners: 61 (left), 291 (right)
         mouth_left = face_landmarks.landmark[61]
         mouth_right = face_landmarks.landmark[291]
-        
-        # Calculate mouth openness (vertical distance)
-        mouth_height = abs(upper_lip.y - lower_lip.y)
-        
-        # Calculate mouth width (horizontal distance)
-        mouth_width = abs(mouth_left.x - mouth_right.x)
-        
-        # Aspect ratio (height/width) - higher when mouth is open
-        if mouth_width > 0:
-            aspect_ratio = mouth_height / mouth_width
+        inner_top = face_landmarks.landmark[78]
+        inner_bot = face_landmarks.landmark[191]
+
+        # Feature vector (all in normalized landmark units).
+        open_h = abs(upper_lip.y - lower_lip.y)       # outer mouth height
+        corner_y = (mouth_left.y + mouth_right.y) * 0.5  # corner verticality
+        mouth_w = abs(mouth_left.x - mouth_right.x)   # corner span
+        inner_open = abs(inner_top.y - inner_bot.y)   # inner openness
+
+        feat = [open_h, corner_y, mouth_w, inner_open]
+
+        if prev_state is not None and "feat" in prev_state:
+            prev_feat = prev_state["feat"]
+            deltas = [abs(a - b) for a, b in zip(feat, prev_feat)]
+            # Weighted movement: height + inner openness matter most for speech.
+            weights = [0.34, 0.16, 0.16, 0.34]
+            movement = sum(d * w for d, w in zip(deltas, weights))
+            # Scale: deltas are ~0.01-0.06 during speech; multiply to ~[0,1].
+            scaled = min(1.0, movement * 22.0)
         else:
-            aspect_ratio = 0
-        
-        # Calculate movement delta (change from previous frame)
-        delta = 0
-        if prev_lip_distance is not None:
-            delta = abs(mouth_height - prev_lip_distance)
-        
-        # Activity score: combination of openness and movement
-        # Weight movement more heavily (0.6) than static openness (0.4)
-        activity_score = (aspect_ratio * 0.4) + (delta * 0.6)
-        
-        return activity_score
-    
-    def _stabilize_positions_with_activity(self, positions, activities, min_shot_duration, switch_threshold):
+            # No previous frame yet — assume low activity.
+            scaled = 0.0
+
+        # Tiny static context so a talking-but-just-opened mouth isn't zero,
+        # but never enough to outweigh actual movement.
+        static_ctx = min(1.0, open_h * 1.5) * 0.08
+        score = min(1.0, scaled * 0.92 + static_ctx)
+
+        return score, {"feat": feat}
+
+    # Maximum number of speaker tracks kept across frames, and the matching
+    # radius (fraction of frame width) for assigning a detected face to an
+    # existing track. Keeps per-face lip state meaningful across frames.
+    _MAX_TRACKS = 4
+    _TRACK_MATCH_DIST = 0.15
+
+    def _mediapipe_analyze_pass1(self, cap, orig_w, orig_h, total_frames,
+                                 crop_w, center_weight, audio_env,
+                                 progress_callback=None):
+        """Shared MediaPipe pass-1 analysis.
+
+        Reads every frame once and returns ``(crop_positions, face_activities)``:
+
+        * ``crop_positions``: per-frame crop x (already no-face-held).
+        * ``face_activities``: per-frame audio-gated talking score for the
+          selected face — the ground-truth signal ``_stabilize_*`` uses to
+          decide speaker switches.
+
+        Active-speaker selection, in priority order:
+          1. Spatial face tracking — each detected face is matched to the
+             nearest existing "track" so per-face lip state (and rolling
+             smoothing) stays attached to the same person frame-to-frame
+             instead of leaking across speakers.
+          2. Movement-dominant lip activity (see ``_calculate_lip_activity``),
+             smoothed over a short rolling window per track.
+          3. Audio gating — the smoothed lip score is multiplied by the audio
+             energy envelope for that frame, so a silently mouth-moving face
+             cannot win over the person actually speaking.
+          4. A light center bias (``center_weight``) breaks ties toward the
+             frame center when activity is ambiguous.
+        """
+        from collections import deque
+
+        crop_positions = []
+        face_activities = []
+        frame_count = 0
+        last_log_time = 0
+        import time
+
+        # Each track: {"x": last_x, "state": lip_state, "buf": deque(maxlen=5)}
+        tracks = []
+
+        def _match_or_track(fx, fy):
+            best_t = None
+            best_d = self._TRACK_MATCH_DIST * orig_w
+            for t in tracks:
+                d = ((t["x"] - fx) ** 2 + (t["y"] - fy) ** 2) ** 0.5
+                if d < best_d:
+                    best_d = d
+                    best_t = t
+            if best_t is not None:
+                best_t["x"] = fx
+                best_t["y"] = fy
+                return best_t
+            if len(tracks) >= self._MAX_TRACKS:
+                # Reuse the oldest/least-recent track slot.
+                best_t = tracks.pop(0)
+                best_t["x"] = fx
+                best_t["y"] = fy
+                best_t["state"] = None
+                best_t["buf"].clear()
+                return best_t
+            t = {"x": fx, "y": fy, "state": None, "buf": deque(maxlen=5)}
+            tracks.append(t)
+            return t
+
+        with self.mp_face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=3,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        ) as face_mesh:
+            last_good_face_x = None
+            no_face_count = 0
+
+            while True:
+                if self.is_cancelled():
+                    cap.release()
+                    raise Exception("Cancelled by user")
+
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                results = face_mesh.process(rgb_frame)
+
+                # Hold the last known speaker position while no face is found.
+                if last_good_face_x is not None:
+                    best_face_x = last_good_face_x
+                else:
+                    best_face_x = orig_w / 2
+                max_activity = 0.0
+                audio_gate = audio_env[frame_count] if frame_count < len(audio_env) else 1.0
+
+                if results.multi_face_landmarks:
+                    faces_data = []
+                    for face_landmarks in results.multi_face_landmarks:
+                        face_x = face_landmarks.landmark[1].x * orig_w
+                        face_y = face_landmarks.landmark[1].y * orig_h
+                        track = _match_or_track(face_x, face_y)
+
+                        # Movement-dominant lip score, carrying per-track state.
+                        activity, state = self._calculate_lip_activity(
+                            face_landmarks, orig_w, orig_h, track["state"]
+                        )
+                        track["state"] = state
+                        track["buf"].append(activity)
+                        smooth_lip = sum(track["buf"]) / len(track["buf"])
+
+                        # Audio gate: talking requires actual sound at this frame.
+                        gated = smooth_lip * (0.25 + 0.75 * audio_gate)
+
+                        center_score = 1.0 - abs(face_x - orig_w / 2) / (orig_w / 2)
+                        combined = gated * (1 - center_weight) + center_score * center_weight
+
+                        faces_data.append({
+                            "x": face_x,
+                            "activity": gated,
+                            "combined": combined,
+                        })
+
+                    if faces_data:
+                        best = max(faces_data, key=lambda f: f["combined"])
+                        best_face_x = best["x"]
+                        max_activity = best["activity"]
+                        last_good_face_x = best_face_x
+                        no_face_count = 0
+                else:
+                    no_face_count += 1
+                    if no_face_count > 60 and last_good_face_x is not None:
+                        best_face_x = orig_w / 2
+
+                crop_x = int(best_face_x - crop_w / 2)
+                crop_x = max(0, min(crop_x, orig_w - crop_w))
+                crop_positions.append(crop_x)
+                face_activities.append(max_activity)
+
+                frame_count += 1
+
+                current_time = time.time()
+                if frame_count % 30 == 0 or (current_time - last_log_time) > 2:
+                    msg = f"    Pass 1: {frame_count}/{total_frames} frames analyzed"
+                    if progress_callback is not None:
+                        progress = (frame_count / total_frames) * 0.4
+                        print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% "
+                              f"({frame_count}/{total_frames} frames)")
+                        sys.stdout.flush()
+                        progress_callback(progress)
+                    else:
+                        self.log(msg)
+                    last_log_time = current_time
+
+        return crop_positions, face_activities
+
+    def _stabilize_positions_with_activity(self, positions, activities, min_shot_duration,
+                                           switch_threshold, audio_env=None):
         """Stabilize crop positions while keeping the active speaker in frame.
 
-        Previous implementation locked each "shot" to a SINGLE static median
-        pixel. When that median fell between speakers (or was polluted by
-        no-face center-fallback values) the crop window showed NO face for the
-        entire shot — the "several seconds with no face" bug.
+        Tracks the current speaker continuously and only commits a deliberate
+        camera "cut" to a NEW speaker once they have been talking (audio + lip),
+        far enough away, for a sustained window.
 
-        This version instead continuously tracks the current speaker:
-          * Follows the speaker's head movement (light EMA) so the face stays
-            centered even if they lean/move.
-          * Only commits a deliberate camera "cut" to a NEW speaker after they
-            have been the most-active face, far enough away, for a sustained
-            window (hysteresis) and after min_shot_duration — so we still get
-            clean speaker switches without flickering.
-          * Ignores momentarily-detected non-talking faces (activity below
-            threshold) so they never steal the crop.
+        Improvements over the earlier static-median version:
+          * Audio is the PRIMARY "is someone talking" signal when available
+            (``audio_env``). A speaker switch is only allowed while there is
+            real audio energy, so silent mouth-movers and detection noise can't
+            trigger a cut.
+          * Hysteresis DECAYS instead of hard-resetting: a brief micro-pause in
+            speech no longer wipes the accumulated candidate evidence, so real
+            speaker changes actually commit (the old hard-reset made legitimate
+            switches fail and left the crop stuck).
+          * Follow-EMA smoothly tracks head movement of the current speaker.
+          * Ignores momentarily-detected non-talking faces so they never steal
+            the crop.
         """
         n = len(positions)
         if n == 0:
@@ -3238,6 +3535,11 @@ Transcript:
         # How many frames a far+active candidate must dominate before we cut
         # to them (~1s, capped so short clips still switch).
         hold_frames = max(8, min(min_shot_duration // 3, 30))
+
+        def _audio_at(i):
+            if audio_env is not None and i < len(audio_env):
+                return audio_env[i]
+            return 1.0
 
         # Pre-smooth raw per-frame positions with a short median window to kill
         # detection jitter while preserving real head movement.
@@ -3251,34 +3553,39 @@ Transcript:
         current_target = float(smooth_raw[0])
         shot_start = 0
         candidate_target = current_target
-        candidate_frames = 0
+        candidate_score = 0.0  # accumulated evidence (decays, not reset)
         tracked = [0] * n
         tracked[0] = smooth_raw[0]
 
         for i in range(1, n):
             frames_in_shot = i - shot_start
             activity = activities[i] if i < len(activities) else 0.0
+            audio = _audio_at(i)
             pos = smooth_raw[i]
 
             is_far = abs(pos - current_target) > switch_distance
-            talking = activity >= switch_threshold
+            # Talking = lip activity AND audio energy (audio is the tiebreaker).
+            talking = activity >= switch_threshold and audio >= 0.15
 
             if is_far and talking:
-                # Accumulate evidence for this candidate speaker
+                # Accumulate evidence for this candidate speaker.
                 if abs(pos - candidate_target) <= switch_distance * 0.6:
-                    candidate_frames += 1
+                    candidate_score += 1.0
                 else:
                     candidate_target = float(pos)
-                    candidate_frames = 1
+                    candidate_score = 1.0
 
-                # Commit a deliberate cut once it's sustained
-                if frames_in_shot >= min_shot_duration and candidate_frames >= hold_frames:
+                if frames_in_shot >= min_shot_duration and candidate_score >= hold_frames:
                     current_target = candidate_target
                     shot_start = i
-                    candidate_frames = 0
+                    candidate_score = 0.0
                     candidate_target = current_target
             else:
-                candidate_frames = 0
+                # DECAY instead of hard reset: a single silent/non-talking frame
+                # only erodes evidence by 1, so natural speech micro-pauses
+                # don't kill a legitimate speaker switch.
+                if not (is_far and talking):
+                    candidate_score = max(0.0, candidate_score - 1.0)
 
             # Follow the current speaker: track their head when they stay near
             # the current target; ignore far non-talking faces entirely.
@@ -3921,10 +4228,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         sys.stdout.flush()  # Force output
         
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        temp_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
+        temp_video = tempfile.NamedTemporaryFile(suffix='.mkv', delete=False).name
         
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(temp_video, fourcc, fps, (out_w, out_h))
+        out = self._LosslessWriter(self, temp_video, fps, (out_w, out_h))
         
         if not out.isOpened():
             cap.release()
@@ -4082,119 +4388,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         switch_threshold = self.mediapipe_settings.get("switch_threshold", 0.3)
         min_shot_duration = self.mediapipe_settings.get("min_shot_duration", 90)
         center_weight = self.mediapipe_settings.get("center_weight", 0.3)
-        
-        # First pass: analyze frames with MediaPipe (0-40%)
-        print("[DEBUG] Pass 1: Analyzing lip movements with MediaPipe...")
+
+        # Audio envelope: the ground-truth "someone is talking" signal used to
+        # gate lip-movement scores and drive speaker switches.
+        audio_env = self._extract_audio_envelope(input_path, total_frames, fps)
+
+        # First pass: analyze frames with MediaPipe (0-40%) — shared helper
+        print("[DEBUG] Pass 1: Analyzing lip movements + audio activity with MediaPipe...")
         sys.stdout.flush()
-        
-        crop_positions = []
-        face_activities = []
-        frame_count = 0
-        last_log_time = 0
-        import time
-        
-        with self.mp_face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=3,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        ) as face_mesh:
-            
-            prev_lip_distances = {}
-            last_good_face_x = None  # Hold position when no face is detected
-            no_face_count = 0
-            
-            while True:
-                if self.is_cancelled():
-                    cap.release()
-                    raise Exception("Cancelled by user")
-                
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                
-                # Convert to RGB for MediaPipe
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = face_mesh.process(rgb_frame)
-                
-                # Default: hold the last known face position (NOT center) so a
-                # few undetected-face frames don't yank the crop away from the
-                # speaker. Center is only used before any face has been seen.
-                if last_good_face_x is not None:
-                    best_face_x = last_good_face_x
-                else:
-                    best_face_x = orig_w / 2
-                max_activity = 0
-                
-                if results.multi_face_landmarks:
-                    faces_data = []
-                    
-                    for face_id, face_landmarks in enumerate(results.multi_face_landmarks):
-                        # Calculate lip activity
-                        activity = self._calculate_lip_activity(
-                            face_landmarks,
-                            orig_w,
-                            orig_h,
-                            prev_lip_distances.get(face_id, None)
-                        )
-                        
-                        # Get face center position
-                        face_x = face_landmarks.landmark[1].x * orig_w
-                        
-                        # Combined score
-                        center_score = 1.0 - abs(face_x - orig_w / 2) / (orig_w / 2)
-                        combined_score = (activity * (1 - center_weight)) + (center_score * center_weight)
-                        
-                        faces_data.append({
-                            'x': face_x,
-                            'activity': activity,
-                            'combined_score': combined_score
-                        })
-                        
-                        # Update previous lip distance
-                        upper_lip = face_landmarks.landmark[13]
-                        lower_lip = face_landmarks.landmark[14]
-                        lip_distance = abs(upper_lip.y - lower_lip.y)
-                        prev_lip_distances[face_id] = lip_distance
-                    
-                    if faces_data:
-                        best_face = max(faces_data, key=lambda f: f['combined_score'])
-                        best_face_x = best_face['x']
-                        max_activity = best_face['activity']
-                        last_good_face_x = best_face_x
-                        no_face_count = 0
-                else:
-                    no_face_count += 1
-                    # After a long stretch with no face at all, allow re-centering
-                    if no_face_count > 60 and last_good_face_x is not None:
-                        best_face_x = orig_w / 2
-                
-                crop_x = int(best_face_x - crop_w / 2)
-                crop_x = max(0, min(crop_x, orig_w - crop_w))
-                crop_positions.append(crop_x)
-                face_activities.append(max_activity)
-                
-                frame_count += 1
-                
-                current_time = time.time()
-                if frame_count % 30 == 0 or (current_time - last_log_time) > 2:
-                    progress = (frame_count / total_frames) * 0.4
-                    print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% ({frame_count}/{total_frames} frames)")
-                    sys.stdout.flush()
-                    progress_callback(progress)
-                    last_log_time = current_time
-        
-        print(f"[DEBUG] Analyzed {frame_count} frames with MediaPipe")
+
+        crop_positions, face_activities = self._mediapipe_analyze_pass1(
+            cap, orig_w, orig_h, total_frames, crop_w, center_weight, audio_env,
+            progress_callback=progress_callback,
+        )
+
+        print(f"[DEBUG] Analyzed {len(crop_positions)} frames with MediaPipe")
         sys.stdout.flush()
-        
+
         # Stabilize positions (40-45%)
         progress_callback(0.4)
         crop_positions = self._stabilize_positions_with_activity(
             crop_positions,
             face_activities,
             min_shot_duration,
-            switch_threshold
+            switch_threshold,
+            audio_env,
         )
         progress_callback(0.45)
         
@@ -4203,10 +4421,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         sys.stdout.flush()
         
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        temp_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
+        temp_video = tempfile.NamedTemporaryFile(suffix='.mkv', delete=False).name
         
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(temp_video, fourcc, fps, (out_w, out_h))
+        out = self._LosslessWriter(self, temp_video, fps, (out_w, out_h))
         
         if not out.isOpened():
             cap.release()

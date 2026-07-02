@@ -45,6 +45,16 @@ class ResultsPage(ctk.CTkFrame):
         header.pack(fill="x", padx=20, pady=(15, 10))
         ctk.CTkLabel(header, text="📋 Results", font=ctk.CTkFont(size=22, weight="bold")).pack(side="left")
         
+        # Batch SEO button (top right)
+        self.seo_batch_btn = ctk.CTkButton(header, text="📝 SEO All", height=32,
+            fg_color="#8e44ad", hover_color="#9b59b6", command=self.add_seo_all)
+        self.seo_batch_btn.pack(side="right", padx=(0, 8))
+
+        # Batch upload button (top right)
+        self.batch_btn = ctk.CTkButton(header, text="📤 Upload All to YT", height=32,
+            fg_color="#c4302b", hover_color="#ff0000", command=self.batch_upload_to_youtube)
+        self.batch_btn.pack(side="right")
+
         # Clips list (scrollable)
         self.clips_frame = ctk.CTkScrollableFrame(self, height=450)
         self.clips_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
@@ -171,6 +181,16 @@ class ResultsPage(ctk.CTkFrame):
             command=lambda c=clip: self.upload_to_youtube(c))
         upload_btn.pack(side="left", padx=2)
         
+        # Facebook Reels upload button
+        ctk.CTkButton(btn_frame, text="📘 FB", width=50, height=30, 
+            fg_color="#1877F2", hover_color="#1258A8",
+            command=lambda c=clip: self.upload_to_facebook(c)).pack(side="left", padx=2)
+        
+        # SEO metadata button (per-clip)
+        ctk.CTkButton(btn_frame, text="📝 SEO", width=60, height=30, 
+            fg_color="#8e44ad", hover_color="#9b59b6",
+            command=lambda c=clip: self.add_seo_for_clip(c)).pack(side="left", padx=2)
+        
         # Credit editor button
         ctk.CTkButton(btn_frame, text="🏷️ Credit", width=60, height=30, 
             fg_color="#16a085", hover_color="#1abc9c",
@@ -204,7 +224,68 @@ class ResultsPage(ctk.CTkFrame):
             messagebox.showerror("Error", "YouTube upload module not available.\nInstall: pip install google-api-python-client google-auth-oauthlib")
         except Exception as e:
             messagebox.showerror("Error", f"Upload error: {str(e)}")
-    
+
+    def upload_to_facebook(self, clip: dict):
+        """Open Facebook Reels upload dialog for a clip"""
+        try:
+            from facebook_uploader import FacebookUploader
+            fb = FacebookUploader()
+
+            if not fb.is_configured():
+                messagebox.showerror("Error", "Facebook not configured.\nPlease set App ID & App Secret.\nGo to Settings → Facebook API.")
+                return
+
+            if not fb.is_authenticated():
+                messagebox.showinfo("Connect Facebook", "Please connect your Facebook account first.\nGo to Settings → Facebook API.")
+                return
+
+            # Reuse the YouTube Title Maker client/config for SEO generation
+            yt_client = self.get_youtube_client()
+            ai_providers = self.config.get("ai_providers", {})
+            yt_config = ai_providers.get("youtube_title_maker", {})
+            model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+
+            from dialogs.facebook_upload import FacebookUploadDialog
+            FacebookUploadDialog(self, clip, yt_client, model,
+                self.config.get("temperature", 1.0))
+
+        except ImportError:
+            messagebox.showerror("Error", "Facebook upload module not available.\nInstall: pip install requests")
+        except Exception as e:
+            messagebox.showerror("Error", f"Upload error: {str(e)}")
+
+    def batch_upload_to_youtube(self):
+        """Open batch YouTube upload dialog for all clips"""
+        if not self.created_clips:
+            messagebox.showinfo("No Clips", "No clips available to upload.")
+            return
+
+        try:
+            from youtube_uploader import YouTubeUploader
+            uploader = YouTubeUploader()
+
+            if not uploader.is_configured():
+                messagebox.showerror("Error", "YouTube not configured.\nPlease add client_secret.json to app folder.\nSee README for setup guide.")
+                return
+
+            if not uploader.is_authenticated():
+                messagebox.showinfo("Connect YouTube", "Please connect your YouTube account first.\nGo to Settings → YouTube tab.")
+                return
+
+            from dialogs.batch_youtube_upload import BatchYouTubeUploadDialog
+            yt_client = self.get_youtube_client()
+            ai_providers = self.config.get("ai_providers", {})
+            yt_config = ai_providers.get("youtube_title_maker", {})
+            model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+
+            BatchYouTubeUploadDialog(self, self.created_clips, yt_client, model,
+                self.config.get("temperature", 1.0))
+
+        except ImportError:
+            messagebox.showerror("Error", "YouTube upload module not available.\nInstall: pip install google-api-python-client google-auth-oauthlib")
+        except Exception as e:
+            messagebox.showerror("Error", f"Batch upload error: {str(e)}")
+
     def edit_credit(self, clip: dict):
         """Open the manual credit editor for a finished clip"""
         try:
@@ -212,6 +293,40 @@ class ResultsPage(ctk.CTkFrame):
             CreditEditorDialog(self, clip, self.config)
         except Exception as e:
             messagebox.showerror("Error", f"Could not open credit editor:\n{str(e)}")
+
+    def _get_seo_config(self):
+        """Resolve yt_client, model, temperature for SEO metadata generation"""
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+        return yt_client, model, temperature
+
+    def add_seo_all(self):
+        """Open SEO metadata dialog for all clips in the list"""
+        if not self.created_clips:
+            messagebox.showinfo("No Clips", "No clips available to add SEO.")
+            return
+        try:
+            from dialogs.seo_metadata import SEOMetadataDialog
+            yt_client, model, temperature = self._get_seo_config()
+            SEOMetadataDialog(self, self.created_clips, yt_client, model, temperature)
+        except ImportError:
+            messagebox.showerror("Error", "SEO metadata module not available.")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open SEO metadata:\n{str(e)}")
+
+    def add_seo_for_clip(self, clip: dict):
+        """Open SEO metadata dialog for a single clip"""
+        try:
+            from dialogs.seo_metadata import SEOMetadataDialog
+            yt_client, model, temperature = self._get_seo_config()
+            SEOMetadataDialog(self, [clip], yt_client, model, temperature)
+        except ImportError:
+            messagebox.showerror("Error", "SEO metadata module not available.")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open SEO metadata:\n{str(e)}")
     
     def upload_to_repliz(self, clip: dict):
         """Open Repliz upload dialog for a clip"""
