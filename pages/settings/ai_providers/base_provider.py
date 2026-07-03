@@ -30,6 +30,9 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
     PROVIDER_MODEL_PRESETS = {}
     # Per-provider voice presets (only used when SHOW_VOICE_FIELD is True).
     PROVIDER_VOICE_PRESETS = {}
+    # Provider type dropdown options. Override in a subclass to add
+    # provider-specific entries (e.g. ElevenLabs for Hook Maker).
+    PROVIDER_TYPE_OPTIONS = ["🎬 YT CLIP AI", "🤖 OPEN AI", "⚡ GROQ", "⚙️ CUSTOM"]
     
     def __init__(self, parent, title, provider_key, config, on_save_callback, on_back_callback):
         self.config = config
@@ -54,7 +57,7 @@ class BaseProviderSettingsPage(BaseSettingsSubPage):
         
         self.provider_type_var = ctk.StringVar(value="ytclip")
         self.provider_dropdown = ctk.CTkOptionMenu(type_frame, 
-            values=["🎬 YT CLIP AI", "🤖 OPEN AI", "⚡ GROQ", "⚙️ CUSTOM"],
+            values=self.PROVIDER_TYPE_OPTIONS,
             variable=self.provider_type_var, height=36,
             command=self._on_provider_type_changed)
         self.provider_dropdown.pack(fill="x", pady=(5, 0))

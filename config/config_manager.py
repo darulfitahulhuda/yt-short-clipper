@@ -294,7 +294,8 @@ class ConfigManager:
             },
             "caption_template": {
                 "name": "capcut",
-                "chunk_size": 4
+                "chunk_size": 4,
+                "font_override": "auto"
             },
             "bg_music": {
                 "music_path": "",

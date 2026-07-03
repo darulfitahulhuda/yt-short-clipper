@@ -72,17 +72,17 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         body.pack(fill="both", expand=True)
 
         # --- Preview column ---
-        preview_col = ctk.CTkFrame(body, fg_color="transparent")
-        preview_col.pack(side="left", padx=(0, 20), anchor="n")
+        preview_col = ctk.CTkFrame(body, fg_color=("gray90", "gray17"), corner_radius=10)
+        preview_col.pack(side="left", padx=(0, 16), anchor="n")
 
         ctk.CTkLabel(
             preview_col,
-            text="Preview",
+            text="\U0001F441  Live Preview",
             font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(anchor="w", pady=(0, 5))
+        ).pack(anchor="w", padx=15, pady=(12, 8))
 
-        canvas_frame = ctk.CTkFrame(preview_col, fg_color=("gray85", "gray20"))
-        canvas_frame.pack()
+        canvas_frame = ctk.CTkFrame(preview_col, fg_color=("gray80", "gray14"), corner_radius=8)
+        canvas_frame.pack(padx=15)
 
         self.canvas = tk.Canvas(
             canvas_frame,
@@ -113,40 +113,40 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
 
         ctk.CTkLabel(
             preview_col,
-            text="Tip: drag the hook box to reposition.",
+            text="\U0001F446 Drag the hook box above to reposition it.",
             font=ctk.CTkFont(size=10),
             text_color="gray",
-        ).pack(anchor="w", pady=(8, 0))
+        ).pack(anchor="w", padx=15, pady=(8, 12))
 
         # --- Controls column ---
         controls = ctk.CTkFrame(body, fg_color="transparent")
         controls.pack(side="left", fill="both", expand=True, anchor="n")
 
-        # Font family
-        ctk.CTkLabel(
-            controls, text="Font", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 5))
+        # === Card: Font ===
+        font_card = self._card(controls, "\U0001F524  Font")
 
+        ctk.CTkLabel(font_card, text="Font Family", font=ctk.CTkFont(size=11)).pack(
+            anchor="w", padx=15
+        )
         font_names = get_font_names()
         if not font_names:
             font_names = ["Arial"]
         self.font_var = ctk.StringVar(value=font_names[0])
         self.font_dropdown = ctk.CTkComboBox(
-            controls,
+            font_card,
             values=font_names,
             variable=self.font_var,
             command=lambda _v: self._update_preview(),
             state="readonly",
             height=36,
         )
-        self.font_dropdown.pack(fill="x", pady=(0, 15))
+        self.font_dropdown.pack(fill="x", padx=15, pady=(5, 12))
 
-        # Font size (as fraction of video width)
-        ctk.CTkLabel(
-            controls, text="Font Size", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 5))
-        size_row = ctk.CTkFrame(controls, fg_color="transparent")
-        size_row.pack(fill="x", pady=(0, 15))
+        ctk.CTkLabel(font_card, text="Font Size", font=ctk.CTkFont(size=11)).pack(
+            anchor="w", padx=15
+        )
+        size_row = ctk.CTkFrame(font_card, fg_color="transparent")
+        size_row.pack(fill="x", padx=15, pady=(5, 14))
         self.font_size_var = ctk.DoubleVar(value=DEFAULT_FONT_SIZE)
         ctk.CTkSlider(
             size_row,
@@ -159,65 +159,81 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.font_size_label = ctk.CTkLabel(size_row, text="5.4%", width=50, anchor="e")
         self.font_size_label.pack(side="right")
 
-        # Font color
-        ctk.CTkLabel(
-            controls, text="Font Color", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 5))
-        font_color_row = ctk.CTkFrame(controls, fg_color="transparent")
-        font_color_row.pack(fill="x", pady=(0, 15))
+        # === Card: Colors ===
+        color_card = self._card(controls, "\U0001F3A8  Colors")
+
+        color_cols = ctk.CTkFrame(color_card, fg_color="transparent")
+        color_cols.pack(fill="x", padx=15, pady=(0, 14))
+        color_cols.grid_columnconfigure(0, weight=1)
+        color_cols.grid_columnconfigure(1, weight=1)
+
+        # Font color (left column)
+        font_color_col = ctk.CTkFrame(color_cols, fg_color="transparent")
+        font_color_col.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkLabel(font_color_col, text="Text Color", font=ctk.CTkFont(size=11)).pack(
+            anchor="w"
+        )
+        font_color_row = ctk.CTkFrame(font_color_col, fg_color="transparent")
+        font_color_row.pack(fill="x", pady=(5, 0))
         self.font_color = DEFAULT_FONT_COLOR
         self.font_color_swatch = tk.Frame(
-            font_color_row, bg=self.font_color, width=36, height=36,
+            font_color_row, bg=self.font_color, width=32, height=32,
             highlightthickness=1, highlightbackground="gray",
+            cursor="hand2",
         )
-        self.font_color_swatch.pack(side="left", padx=(0, 10))
+        self.font_color_swatch.pack(side="left", padx=(0, 8))
         self.font_color_swatch.pack_propagate(False)
-        self.font_color_entry = ctk.CTkEntry(font_color_row, width=120, height=36)
+        self.font_color_swatch.bind("<Button-1>", lambda _e: self._pick_color("font"))
+        self.font_color_entry = ctk.CTkEntry(font_color_row, height=32)
         self.font_color_entry.insert(0, self.font_color)
         self.font_color_entry.bind("<Return>", lambda _e: self._apply_color_entry("font"))
         self.font_color_entry.bind("<FocusOut>", lambda _e: self._apply_color_entry("font"))
-        self.font_color_entry.pack(side="left", padx=(0, 10))
-        ctk.CTkButton(
-            font_color_row, text="Pick...", width=80, height=36,
-            command=lambda: self._pick_color("font"),
-        ).pack(side="left")
+        self.font_color_entry.pack(side="left", fill="x", expand=True)
 
-        # Background color
-        ctk.CTkLabel(
-            controls, text="Background Color", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 5))
-        bg_color_row = ctk.CTkFrame(controls, fg_color="transparent")
-        bg_color_row.pack(fill="x", pady=(0, 15))
+        # Background color (right column)
+        bg_color_col = ctk.CTkFrame(color_cols, fg_color="transparent")
+        bg_color_col.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        ctk.CTkLabel(bg_color_col, text="Background Color", font=ctk.CTkFont(size=11)).pack(
+            anchor="w"
+        )
+        bg_color_row = ctk.CTkFrame(bg_color_col, fg_color="transparent")
+        bg_color_row.pack(fill="x", pady=(5, 0))
         self.bg_color = DEFAULT_BG_COLOR
         self.bg_color_swatch = tk.Frame(
-            bg_color_row, bg=self.bg_color, width=36, height=36,
+            bg_color_row, bg=self.bg_color, width=32, height=32,
             highlightthickness=1, highlightbackground="gray",
+            cursor="hand2",
         )
-        self.bg_color_swatch.pack(side="left", padx=(0, 10))
+        self.bg_color_swatch.pack(side="left", padx=(0, 8))
         self.bg_color_swatch.pack_propagate(False)
-        self.bg_color_entry = ctk.CTkEntry(bg_color_row, width=120, height=36)
+        self.bg_color_swatch.bind("<Button-1>", lambda _e: self._pick_color("bg"))
+        self.bg_color_entry = ctk.CTkEntry(bg_color_row, height=32)
         self.bg_color_entry.insert(0, self.bg_color)
         self.bg_color_entry.bind("<Return>", lambda _e: self._apply_color_entry("bg"))
         self.bg_color_entry.bind("<FocusOut>", lambda _e: self._apply_color_entry("bg"))
-        self.bg_color_entry.pack(side="left", padx=(0, 10))
-        ctk.CTkButton(
-            bg_color_row, text="Pick...", width=80, height=36,
-            command=lambda: self._pick_color("bg"),
-        ).pack(side="left")
+        self.bg_color_entry.pack(side="left", fill="x", expand=True)
 
-        # Corner radius
         ctk.CTkLabel(
-            controls, text="Corner Radius (px)",
-            font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(anchor="w", pady=(0, 5))
+            color_card,
+            text="Tip: click a color swatch to open the color picker, or type a hex code.",
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+        ).pack(anchor="w", padx=15, pady=(0, 14))
+
+        # === Card: Shape & Position ===
+        shape_card = self._card(controls, "\U0001F4D0  Shape & Position")
+
         ctk.CTkLabel(
-            controls,
+            shape_card, text="Corner Radius (px)", font=ctk.CTkFont(size=11)
+        ).pack(anchor="w", padx=15)
+        ctk.CTkLabel(
+            shape_card,
             text="In output video pixels (0 = sharp corners).",
             font=ctk.CTkFont(size=10),
             text_color="gray",
-        ).pack(anchor="w", pady=(0, 5))
-        radius_row = ctk.CTkFrame(controls, fg_color="transparent")
-        radius_row.pack(fill="x", pady=(0, 15))
+        ).pack(anchor="w", padx=15, pady=(2, 0))
+        radius_row = ctk.CTkFrame(shape_card, fg_color="transparent")
+        radius_row.pack(fill="x", padx=15, pady=(5, 14))
         self.corner_radius_var = ctk.IntVar(value=DEFAULT_CORNER_RADIUS)
         ctk.CTkSlider(
             radius_row,
@@ -230,38 +246,57 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.radius_label = ctk.CTkLabel(radius_row, text="0 px", width=60, anchor="e")
         self.radius_label.pack(side="right")
 
-        # Animation (modern hook motion)
         ctk.CTkLabel(
-            controls, text="Animation",
-            font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(anchor="w", pady=(0, 5))
+            shape_card, text="Position Presets", font=ctk.CTkFont(size=11)
+        ).pack(anchor="w", padx=15)
+        preset_row = ctk.CTkFrame(shape_card, fg_color="transparent")
+        preset_row.pack(fill="x", padx=15, pady=(5, 10))
+        for label, y_frac in (("Top", 0.15), ("Middle", 0.5), ("Bottom", 0.85)):
+            ctk.CTkButton(
+                preset_row, text=label, height=30,
+                fg_color=("gray75", "gray25"), hover_color=("gray65", "gray32"),
+                command=lambda y=y_frac: self._set_position_preset(y),
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6) if label != "Bottom" else (0, 0))
+
+        self.position_label = ctk.CTkLabel(
+            shape_card,
+            text="X: 50%  Y: 33%",
+            font=ctk.CTkFont(size=11),
+            text_color="gray",
+        )
+        self.position_label.pack(anchor="w", padx=15, pady=(0, 14))
+
+        # === Card: Animation & Voice ===
+        motion_card = self._card(controls, "\U0001F3AC  Animation & Voice")
+
+        ctk.CTkLabel(motion_card, text="Animation", font=ctk.CTkFont(size=11)).pack(
+            anchor="w", padx=15
+        )
         ctk.CTkLabel(
-            controls,
+            motion_card,
             text="Ken Burns = slow zoom on background. Pop = text pops in.",
             font=ctk.CTkFont(size=10),
             text_color="gray",
-        ).pack(anchor="w", pady=(0, 5))
+        ).pack(anchor="w", padx=15, pady=(2, 0))
         self.animation_values = ["Ken Burns + Pop", "Ken Burns", "Pop Only", "None (Static)"]
         self.animation_keys = ["ken_burns+pop", "ken_burns", "pop", "none"]
         self.animation_var = ctk.StringVar(value=self.animation_values[0])
         ctk.CTkOptionMenu(
-            controls, values=self.animation_values, variable=self.animation_var,
+            motion_card, values=self.animation_values, variable=self.animation_var,
             height=36,
-        ).pack(fill="x", pady=(0, 15))
+        ).pack(fill="x", padx=15, pady=(5, 14))
 
-        # Voice speed (hook narration speed)
+        ctk.CTkLabel(motion_card, text="Voice Speed", font=ctk.CTkFont(size=11)).pack(
+            anchor="w", padx=15
+        )
         ctk.CTkLabel(
-            controls, text="Voice Speed",
-            font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(anchor="w", pady=(0, 5))
-        ctk.CTkLabel(
-            controls,
+            motion_card,
             text="Talking speed of the hook voice (1.0x = normal).",
             font=ctk.CTkFont(size=10),
             text_color="gray",
-        ).pack(anchor="w", pady=(0, 5))
-        speed_row = ctk.CTkFrame(controls, fg_color="transparent")
-        speed_row.pack(fill="x", pady=(0, 15))
+        ).pack(anchor="w", padx=15, pady=(2, 0))
+        speed_row = ctk.CTkFrame(motion_card, fg_color="transparent")
+        speed_row.pack(fill="x", padx=15, pady=(5, 14))
         self.tts_speed_var = ctk.DoubleVar(value=DEFAULT_TTS_SPEED)
         ctk.CTkSlider(
             speed_row,
@@ -274,26 +309,14 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.tts_speed_label = ctk.CTkLabel(speed_row, text="1.0x", width=50, anchor="e")
         self.tts_speed_label.pack(side="right")
 
-        # Position fields (read-only display, kept in sync with drag)
-        ctk.CTkLabel(
-            controls, text="Position", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 5))
-        self.position_label = ctk.CTkLabel(
-            controls,
-            text="X: 50% Y: 33%",
-            font=ctk.CTkFont(size=11),
-            text_color="gray",
-        )
-        self.position_label.pack(anchor="w", pady=(0, 10))
-
         ctk.CTkButton(
             controls,
-            text="Reset to Default",
-            height=32,
+            text="\u21BA Reset to Default",
+            height=34,
             fg_color=("gray70", "gray30"),
             hover_color=("gray60", "gray35"),
             command=self._reset_defaults,
-        ).pack(fill="x", pady=(5, 0))
+        ).pack(fill="x", pady=(2, 0))
 
         # Save button at bottom of content
         self.create_save_button(self.save_settings)
@@ -304,6 +327,20 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
 
         # Initial preview render
         self.after(100, self._update_preview)
+
+    def _card(self, parent, title):
+        """Create a titled card frame (matches the app's section style)."""
+        card = ctk.CTkFrame(parent, fg_color=("gray90", "gray17"), corner_radius=10)
+        card.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(
+            card, text=title, font=ctk.CTkFont(size=13, weight="bold")
+        ).pack(anchor="w", padx=15, pady=(12, 8))
+        return card
+
+    def _set_position_preset(self, y_frac: float):
+        self.pos_x_var.set(DEFAULT_POS_X)
+        self.pos_y_var.set(y_frac)
+        self._update_preview()
 
     # ------------------------------------------------------------------
     # Voice speed label

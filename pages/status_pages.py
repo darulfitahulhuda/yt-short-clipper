@@ -188,7 +188,34 @@ class APIStatusPage(ctk.CTkFrame):
                         il.configure(text="Configure in Settings")
                     ))
                     continue
-                
+
+                # ElevenLabs (hook_maker only) is not an OpenAI-compatible
+                # endpoint, so it can't be checked via client.models.list().
+                if "elevenlabs.io" in base_url:
+                    try:
+                        import requests
+                        resp = requests.get(
+                            "https://api.elevenlabs.io/v1/user",
+                            headers={"xi-api-key": api_key}, timeout=10
+                        )
+                        if resp.status_code == 200:
+                            self.after(0, lambda sl=status_label, il=info_label, m=model: (
+                                sl.configure(text="✓ Connected", text_color="green"),
+                                il.configure(text=f"Model: {m} (ElevenLabs)")
+                            ))
+                        else:
+                            self.after(0, lambda sl=status_label, il=info_label, s=resp.status_code: (
+                                sl.configure(text="✗ Error", text_color="red"),
+                                il.configure(text=f"HTTP {s}")
+                            ))
+                    except Exception as e:
+                        err_msg = str(e)[:40]
+                        self.after(0, lambda sl=status_label, il=info_label, err=err_msg: (
+                            sl.configure(text="✗ Error", text_color="red"),
+                            il.configure(text=f"{err}")
+                        ))
+                    continue
+
                 try:
                     client = OpenAI(api_key=api_key, base_url=base_url)
                     

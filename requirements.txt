@@ -10,6 +10,11 @@ yt-dlp>=2026.3.17
 curl-cffi>=0.14.0
 python-dotenv>=1.0.0
 
+# Real-time voice hook (mic capture + VAD)
+sounddevice>=0.4.6
+webrtcvad>=2.0.10
+setuptools<81  # webrtcvad still imports pkg_resources
+
 # YouTube Upload
 google-api-python-client>=2.100.0
 google-auth-oauthlib>=1.1.0

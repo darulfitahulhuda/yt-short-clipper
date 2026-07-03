@@ -14,11 +14,38 @@ ASS colour format note: colours are in BGR hex as &HAABBGGRR& where AA is alpha
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
 # Default word grouping per template (overridable via config).
 DEFAULT_CHUNK_SIZE = 4
+
+# ASS canvas resolution used by render_ass_header (kept in sync with it).
+PLAY_RES_X = 1080
+PLAY_RES_Y = 1920
+
+# Fonts we ship with the app so captions look identical on every machine,
+# regardless of what's installed on the host OS (Content-Quality: bundled
+# fonts). Maps the ASS Fontname to its file in assets/fonts.
+BUNDLED_FONTS = {
+    "Anton": "Anton-Regular.ttf",
+    "Montserrat Black": "Montserrat-Black.ttf",
+}
+
+
+def _bundle_root() -> Path:
+    """Base directory the app is running from (handles PyInstaller onefile)."""
+    if hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+def get_fonts_dir() -> str:
+    """Absolute path to the bundled assets/fonts directory (for ffmpeg fontsdir)."""
+    return str(_bundle_root() / "assets" / "fonts")
 
 CAPTION_TEMPLATES: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------
@@ -94,6 +121,7 @@ CAPTION_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "chunk_size": 6,
         "per_word_event": False,           # one event per chunk
         "event_tags": "",
+        "auto_bold_font": False,            # keep genuinely clean/thin, don't force bold
     },
 
     # ------------------------------------------------------------------
@@ -232,6 +260,46 @@ CAPTION_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "chunk_size": 7,
         "per_word_event": False,
         "event_tags": "",
+        "auto_bold_font": False,            # formal banner look, not a bold pop font
+    },
+
+    # ------------------------------------------------------------------
+    # opus — Opus Clip-style word karaoke: one word at a time, bundled
+    # heavy font, glowing pulse outline and a rounded capsule behind the
+    # active word that hugs its width.
+    # ------------------------------------------------------------------
+    "opus": {
+        "name": "Opus Style (Word Karaoke)",
+        "description": "One word at a time, bold bundled font, glow pulse, rounded capsule highlight.",
+        "fontname": "Anton",
+        "fontsize": 88,
+        "primary_colour": "&H00FFFFFF&",
+        "secondary_colour": "&H000000FF&",
+        "outline_colour": "&H00000000&",
+        "back_colour": "&H00000000&",
+        "bold": -1,
+        "italic": 0,
+        "outline": 3,
+        "shadow": 0,
+        "alignment": 2,
+        "margin_v": 460,
+        "active_colour": "&H00FFFFFF&",     # word stays white; capsule + glow carry the pop
+        "upper_case": True,
+        "chunk_size": 1,                    # word-by-word (single active word, Opus style)
+        "per_word_event": True,
+        "auto_bold_font": True,             # always use the bundled heavy font
+        "event_tags": "",
+        "pop": True,
+        "pop_scale": 116,
+        "pop_bounce": 130,
+        "glow_pulse": True,                 # animated outline/blur pulse
+        "active_glow": "&H0037E5FE&",       # warm amber glow tint (BGR)
+        "fade_in": 40,
+        "fade_out": 60,
+        "rounded_box": True,                # draw a capsule behind the word
+        "box_colour": "&H0037E5FE&",        # warm amber-yellow capsule (BGR)
+        "box_padding_x": 0.42,              # * fontsize
+        "box_padding_y": 0.24,              # * fontsize
     },
 }
 
@@ -320,11 +388,26 @@ def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int,
         settle = int(t.get("pop_scale", 118))      # resting scale %
         glow = t.get("active_glow")
         glow_tag = f"\\3c{glow}" if glow else ""
+        pulse_tag = ""
+        if t.get("glow_pulse"):
+            # Animated outline width + blur pulse for a "glowing" feel.
+            base_bord = int(t.get("outline", 3))
+            peak_bord = base_bord + 3
+            pulse_tag = (
+                f"\\t(0,100,\\bord{peak_bord}\\blur2)"
+                f"\\t(100,260,\\bord{base_bord}\\blur0)"
+            )
         pop_block = (
-            f"\\fscx100\\fscy100{glow_tag}"
+            f"\\fscx100\\fscy100{glow_tag}{pulse_tag}"
             f"\\t(0,80,\\fscx{peak}\\fscy{peak})"
             f"\\t(80,180,\\fscx{settle}\\fscy{settle})"
         )
+
+    # Smooth fade in/out for word-by-word (chunk_size=1) templates so the
+    # previous word dissolves instead of hard-cutting ("kotak-kotak" fix).
+    fade_tag_word = ""
+    if t.get("per_word_event", True) and (t.get("fade_in") or t.get("fade_out")):
+        fade_tag_word = f"\\fad({int(t.get('fade_in', 0))},{int(t.get('fade_out', 0))})"
 
     def fmt(w: str) -> str:
         return w.upper() if upper else w
@@ -356,11 +439,11 @@ def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int,
                 # Boxed active word (karaoke / bouncy) with optional bounce
                 box = t["active_box_colour"]
                 parts.append(
-                    f"{{{pop_block}\\3c{active}{{\\4c{box}}}\\c{active}}}{wt}"
+                    f"{{{fade_tag_word}{pop_block}\\3c{active}{{\\4c{box}}}\\c{active}}}{wt}"
                     f"{{\\r}}"
                 )
             else:
-                parts.append(f"{{{pop_block}\\c{active}}}{wt}{{\\r}}")
+                parts.append(f"{{{fade_tag_word}{pop_block}\\c{active}}}{wt}{{\\r}}")
         elif is_emph:
             # Emphasis keyword that isn't the currently active word:
             # colour it + bold so it pops throughout the chunk.
@@ -400,6 +483,80 @@ def get_chunk_size(t: Dict[str, Any], config_override: Optional[int] = None) -> 
 
 
 # ----------------------------------------------------------------------
+# Rounded capsule background (Content-Quality: "hugging" box behind text)
+# ----------------------------------------------------------------------
+def box_center_y(t: Dict[str, Any]) -> int:
+    """Vertical center point (ASS canvas coords) for the rounded capsule /
+    positioned text, derived from the template's bottom margin."""
+    return PLAY_RES_Y - int(t.get("margin_v", 450))
+
+
+def _estimate_word_width(word: str, fontsize: float) -> float:
+    """Rough glyph-width estimate for bold condensed display fonts
+    (Anton / Montserrat Black are close to this average)."""
+    return len(word) * fontsize * 0.62
+
+
+def _rounded_rect_path(w: float, h: float, r: float) -> str:
+    """Return ASS vector-drawing commands for a rounded rectangle spanning
+    (0,0) to (w,h) — i.e. anchored at its own top-left corner. Vector
+    drawings in libass are placed with \\pos as their top-left regardless of
+    \\an, so callers should pair this with \\an7 and offset \\pos by
+    (-w/2, -h/2) from the desired visual center."""
+    r = max(0, min(r, w / 2, h / 2))
+
+    def n(v: float) -> str:
+        return f"{v:.1f}"
+
+    return (
+        f"m {n(r)} 0 "
+        f"l {n(w - r)} 0 "
+        f"b {n(w - r)} 0 {n(w)} 0 {n(w)} {n(r)} "
+        f"l {n(w)} {n(h - r)} "
+        f"b {n(w)} {n(h - r)} {n(w)} {n(h)} {n(w - r)} {n(h)} "
+        f"l {n(r)} {n(h)} "
+        f"b {n(r)} {n(h)} 0 {n(h)} 0 {n(h - r)} "
+        f"l 0 {n(r)} "
+        f"b 0 {n(r)} 0 0 {n(r)} 0"
+    )
+
+
+def text_pos_prefix(t: Dict[str, Any]) -> str:
+    """``\\an5\\pos(x,y)`` override tag centering text at the same anchor
+    point used by the rounded capsule, so both line up exactly."""
+    x = PLAY_RES_X // 2
+    y = box_center_y(t)
+    return f"\\an5\\pos({x},{y})"
+
+
+def build_box_event_text(t: Dict[str, Any], word: str) -> Optional[str]:
+    """Build the ASS dialogue text for the rounded capsule drawn behind a
+    single active word. Returns None if the template doesn't request one.
+
+    Meant to be emitted as its own Dialogue event on a lower Layer than the
+    word's text event, both sharing the same Start/End and centered via
+    ``\\an5\\pos`` so the capsule "hugs" the word regardless of its length.
+    """
+    if not t.get("rounded_box"):
+        return None
+    fontsize = float(t.get("fontsize", 70))
+    pad_x = fontsize * float(t.get("box_padding_x", 0.4))
+    pad_y = fontsize * float(t.get("box_padding_y", 0.24))
+    w = _estimate_word_width(word, fontsize) + pad_x * 2
+    h = fontsize + pad_y * 2
+    radius = min(h * 0.45, 32)
+    path = _rounded_rect_path(w, h, radius)
+    colour = t.get("box_colour", "&H00FFFFFF&")
+    cx = PLAY_RES_X // 2
+    cy = box_center_y(t)
+    # Vector drawings anchor at their own top-left regardless of \an, so
+    # shift \pos by half the box size to make (cx, cy) the visual center.
+    x = cx - w / 2
+    y = cy - h / 2
+    return f"{{\\an7\\pos({x:.1f},{y:.1f})\\1c{colour}\\bord0\\shad0\\p1}}{path}{{\\p0}}"
+
+
+# ----------------------------------------------------------------------
 # Bold system-font detection (Content-Quality: modern captions)
 # ----------------------------------------------------------------------
 # Heavily-built font families, ordered by "modern/heavy" preference.
@@ -426,15 +583,26 @@ _resolved_font: Optional[str] = None
 
 
 def resolve_caption_font() -> str:
-    """Return a heavy/bold font family available on this machine.
+    """Return a heavy/bold font family available for captions.
 
-    Falls back to ``Arial Black`` if nothing better is found (libass will then
-    resolve via fontconfig). Cached after the first call.
+    Prefers the fonts bundled in ``assets/fonts`` (guaranteed present
+    regardless of host OS) so captions render identically everywhere.
+    Falls back to scanning installed system fonts, then to ``Arial Black``
+    (libass resolves that via fontconfig). Cached after the first call.
     """
     global _resolved_font
     if _resolved_font is not None:
         return _resolved_font
 
+    # 1) Bundled fonts shipped with the app — always available, no fontconfig
+    #    dependency, consistent across Windows/macOS/Linux.
+    fonts_dir = get_fonts_dir()
+    for name, filename in BUNDLED_FONTS.items():
+        if os.path.isfile(os.path.join(fonts_dir, filename)):
+            _resolved_font = name
+            return name
+
+    # 2) Scan installed system fonts as a fallback (dev checkouts missing assets).
     try:
         from utils.font_scanner import scan_system_fonts
         available = {name for name, _ in scan_system_fonts()}
@@ -463,11 +631,32 @@ def resolve_caption_font() -> str:
 
 def apply_resolved_font(t: Dict[str, Any]) -> Dict[str, Any]:
     """Return a copy of template ``t`` with its fontname swapped to a detected
-    bold system font (best-effort, never raises)."""
+    bold font (bundled first, then system), best-effort, never raises.
+
+    Templates that set ``auto_bold_font: False`` (e.g. "minimalist", "news")
+    keep their own lighter fontname untouched.
+    """
+    if not t.get("auto_bold_font", True):
+        return dict(t)
     try:
         resolved = resolve_caption_font()
         t = dict(t)
         t["fontname"] = resolved
     except Exception:
         pass
+    return t
+
+
+def apply_font_override(t: Dict[str, Any], font_override: Optional[str]) -> Dict[str, Any]:
+    """Return a copy of ``t`` with ``fontname`` forced to ``font_override``.
+
+    Used when the user explicitly picks a font in the Caption Style settings
+    (e.g. "Anton" or "Montserrat Black") instead of the per-template default
+    or the auto-resolved bold font. Pass ``None``/``"auto"``/``""`` to leave
+    the template's fontname untouched.
+    """
+    if not font_override or font_override.lower() == "auto":
+        return t
+    t = dict(t)
+    t["fontname"] = font_override
     return t

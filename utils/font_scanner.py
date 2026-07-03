@@ -28,6 +28,17 @@ def _get_font_directories() -> List[Path]:
     """Return list of directories to scan for fonts on the current platform."""
     dirs: List[Path] = []
 
+    # Fonts bundled with the app (assets/fonts, e.g. Anton, Montserrat Black).
+    # Always included first so they're guaranteed to appear in the picker
+    # regardless of what's installed on the host OS.
+    try:
+        from caption_templates import get_fonts_dir
+        bundled = Path(get_fonts_dir())
+        if bundled.exists():
+            dirs.append(bundled)
+    except Exception:
+        pass
+
     if sys.platform == "win32":
         # System fonts
         win_dir = os.environ.get("WINDIR", r"C:\Windows")

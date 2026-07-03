@@ -146,6 +146,11 @@ class AutoClipperCore:
                 "instructions",
                 "Speak in Indonesian (Bahasa Indonesia) with a natural, clear, native Indonesian accent. Use correct Indonesian pronunciation."
             )
+            # ElevenLabs is not an OpenAI-compatible endpoint (different auth
+            # header, request/response shape) so it's handled via a separate
+            # code path in _generate_tts_elevenlabs() instead of self.tts_client.
+            self.tts_provider = "elevenlabs" if "elevenlabs.io" in str(hm_config.get("base_url", "")) else "openai"
+            self.tts_api_key = hm_config.get("api_key", "")
         else:
             # Fallback to single client (backward compatibility)
             self.highlight_client = client
@@ -159,6 +164,8 @@ class AutoClipperCore:
                 "Speak in Indonesian (Bahasa Indonesia) with a natural, clear, native Indonesian accent. "
                 "Use correct Indonesian pronunciation."
             )
+            self.tts_provider = "openai"
+            self.tts_api_key = ""
         
         # Keep original client for backward compatibility
         self.client = client
@@ -212,6 +219,7 @@ class AutoClipperCore:
         # Caption template (Content-Quality Feature #8) — set via _apply_advanced_tools
         self.caption_template_name = "capcut"
         self.caption_chunk_size = None
+        self.caption_font_override = "auto"
         
         # GPU acceleration settings
         self.gpu_enabled = False
@@ -523,6 +531,60 @@ class AutoClipperCore:
         if "groq.com" in str(self.tts_client.base_url):
             kwargs.pop("speed", None)
         return kwargs
+
+    def _generate_tts_elevenlabs(self, hook_text: str) -> bytes:
+        """Generate hook TTS audio via the ElevenLabs API.
+
+        ElevenLabs is NOT an OpenAI-compatible endpoint (auth uses an
+        ``xi-api-key`` header, not Bearer; the request/response shape is
+        also different), so it's handled here instead of via
+        ``self.tts_client.audio.speech.create()``.
+        """
+        import requests
+
+        voice_id = (self.tts_voice or "21m00Tcm4TlvDq8ikWAM").strip()  # default: "Rachel"
+        model_id = (self.tts_model or "eleven_multilingual_v2").strip()
+
+        try:
+            tts_speed = float((self.hook_style_settings or {}).get("tts_speed", 1.0))
+        except (TypeError, ValueError):
+            tts_speed = 1.0
+
+        voice_settings = {"stability": 0.5, "similarity_boost": 0.75}
+        # ElevenLabs' "speed" voice setting only accepts roughly 0.7-1.2.
+        if abs(tts_speed - 1.0) > 1e-6:
+            voice_settings["speed"] = max(0.7, min(1.2, tts_speed))
+
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        headers = {
+            "xi-api-key": self.tts_api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        }
+        payload = {
+            "text": hook_text,
+            "model_id": model_id,
+            "voice_settings": voice_settings,
+        }
+
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        except requests.exceptions.RequestException as e:
+            self.log(f"  ❌ ElevenLabs TTS Connection Error: {e}")
+            raise Exception(f"ElevenLabs TTS connection failed!\n\nError: {e}")
+
+        if resp.status_code != 200:
+            detail = resp.text[:300]
+            self.log(f"  ❌ ElevenLabs TTS API Error (HTTP {resp.status_code}): {detail}")
+            raise Exception(
+                f"ElevenLabs TTS (Hook) API Error!\n\n"
+                f"Status: {resp.status_code}\n"
+                f"Message: {detail}\n"
+                f"Voice ID: {voice_id}\n"
+                f"Model: {model_id}\n\n"
+                f"Check your Hook Maker API settings (API key + voice ID)."
+            )
+        return resp.content
 
     def _get_ffmpeg_font_path(self) -> str:
         """Get fontfile argument for FFmpeg drawtext filter, platform-aware"""
@@ -3646,8 +3708,12 @@ Transcript:
         
         # Generate TTS audio
         try:
-            tts_kwargs = self._build_tts_kwargs(hook_text)
-            tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
+            if getattr(self, "tts_provider", "openai") == "elevenlabs":
+                audio_bytes = self._generate_tts_elevenlabs(hook_text)
+            else:
+                tts_kwargs = self._build_tts_kwargs(hook_text)
+                tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
+                audio_bytes = tts_response.content
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
             raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
@@ -3671,7 +3737,7 @@ Transcript:
         
         tts_file = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False).name
         with open(tts_file, 'wb') as f:
-            f.write(tts_response.content)
+            f.write(audio_bytes)
         
         # Get TTS duration using ffprobe
         probe_cmd = [
@@ -3954,12 +4020,20 @@ Transcript:
         # Burn subtitles into video using GPU/CPU encoder
         # Escape path for FFmpeg on Windows
         ass_path_escaped = ass_file.replace('\\', '/').replace(':', '\\:')
-        
+        try:
+            from caption_templates import get_fonts_dir
+            fonts_dir_escaped = get_fonts_dir().replace('\\', '/').replace(':', '\\:')
+        except Exception:
+            fonts_dir_escaped = None
+
         encoder_args = self.get_video_encoder_args()
+        ass_filter = f"ass='{ass_path_escaped}'"
+        if fonts_dir_escaped:
+            ass_filter += f":fontsdir='{fonts_dir_escaped}'"
         cmd = [
             self.ffmpeg_path, "-y",
             "-i", input_path,
-            "-vf", f"ass='{ass_path_escaped}'",
+            "-vf", ass_filter,
             *encoder_args,
             "-c:a", "copy",
             output_path
@@ -3974,7 +4048,8 @@ Transcript:
             import shutil
             shutil.copy(input_path, output_path)
     
-    def create_ass_subtitle_capcut(self, transcript, output_path: str, time_offset: float = 0):
+    def create_ass_subtitle_capcut(self, transcript, output_path: str, time_offset: float = 0,
+                                   emphasis_words=None):
         """Create ASS subtitle file using the selected caption template.
         
         Content-Quality Feature #8: styling is driven by `caption_templates.py`
@@ -3985,10 +4060,21 @@ Transcript:
         try:
             from caption_templates import (
                 get_template, render_ass_header, build_event_text, get_chunk_size,
-                apply_resolved_font
+                apply_resolved_font, apply_font_override, build_box_event_text, text_pos_prefix
             )
             tpl = apply_resolved_font(get_template(self.caption_template_name))
+            tpl = apply_font_override(tpl, getattr(self, "caption_font_override", "auto"))
             chunk_size = get_chunk_size(tpl, self.caption_chunk_size)
+            # Inject emphasis-highlight config into the template copy so
+            # build_event_text can bold/colour keywords.
+            kh = self.keyword_highlight_settings or {}
+            if kh.get("enabled") and tpl is not None:
+                tpl = dict(tpl)  # work on a copy
+                tpl["emphasis"] = {
+                    "enabled": True,
+                    "bold": kh.get("bold", True),
+                    "colour": kh.get("colour", "&H0000BFFF&"),
+                }
             ass_content = render_ass_header(tpl)
         except Exception:
             # Fallback to original hardcoded style if the module is unavailable
@@ -4011,6 +4097,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
         
         events = []
+
+        # Resolve the emphasis keyword set. Caller may pass it directly;
+        # otherwise fall back to the zoom keywords (shared emphasis vocabulary).
+        if emphasis_words is None and (self.keyword_highlight_settings or {}).get("enabled"):
+            emphasis_words = self._get_keyword_set()
         
         # Check if we have word-level timestamps
         if hasattr(transcript, 'words') and transcript.words:
@@ -4037,15 +4128,45 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if not chunk:
                     continue
 
-                if tpl is not None and tpl.get("per_word_event", True):
-                    # Word-by-word events with active-word highlighting (template-driven)
-                    for j, current_word in enumerate(chunk):
-                        word_start, word_end = _word_span(i + j, current_word)
+                if tpl is not None:
+                    # Template-driven rendering (handles both per-word and
+                    # chunk-only templates, including emphasis highlighting).
+                    if tpl.get("per_word_event", True):
+                        for j, current_word in enumerate(chunk):
+                            word_start, word_end = _word_span(i + j, current_word)
+                            raw_words = [w.word.strip() for w in chunk]
+                            text = build_event_text(tpl, raw_words, j, emphasis_words)
+                            start_ts = self.format_time(word_start)
+                            end_ts = self.format_time(word_end)
+                            if tpl.get("rounded_box"):
+                                # Rounded capsule hugging the active word: drawn as
+                                # its own lower-layer event, centered on the same
+                                # anchor point as the (also repositioned) text.
+                                box_text = build_box_event_text(tpl, raw_words[j])
+                                if box_text:
+                                    events.append({
+                                        'start': start_ts,
+                                        'end': end_ts,
+                                        'text': box_text,
+                                        'layer': 0,
+                                    })
+                                    text = "{" + text_pos_prefix(tpl) + "}" + text
+                            events.append({
+                                'start': start_ts,
+                                'end': end_ts,
+                                'text': text,
+                                'layer': 1 if tpl.get("rounded_box") else 0,
+                            })
+                    else:
+                        # Chunk-only template: one event per chunk, emphasis
+                        # words still get bolded/coloured throughout.
+                        chunk_start, _ = _word_span(i, chunk[0])
+                        _, chunk_end = _word_span(i + len(chunk) - 1, chunk[-1])
                         raw_words = [w.word.strip() for w in chunk]
-                        text = build_event_text(tpl, raw_words, j)
+                        text = build_event_text(tpl, raw_words, -1, emphasis_words)
                         events.append({
-                            'start': self.format_time(word_start),
-                            'end': self.format_time(word_end),
+                            'start': self.format_time(chunk_start),
+                            'end': self.format_time(chunk_end),
                             'text': text
                         })
                 else:
@@ -4079,7 +4200,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     end = start + 0.02
                 text = segment.get('text', '').strip()
                 if tpl is not None:
-                    text = build_event_text(tpl, text.split(), -1)
+                    text = build_event_text(tpl, text.split(), -1, emphasis_words)
                 else:
                     text = text.upper()
                 
@@ -4092,7 +4213,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         # Write events to ASS file
         for event in events:
-            ass_content += f"Dialogue: 0,{event['start']},{event['end']},Default,,0,0,0,,{event['text']}\n"
+            layer = event.get('layer', 0)
+            ass_content += f"Dialogue: {layer},{event['start']},{event['end']},Default,,0,0,0,,{event['text']}\n"
         
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(ass_content)
@@ -4171,8 +4293,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ]
 
     def _get_keyword_set(self) -> set:
-        """Resolve the active keyword set (custom config overrides defaults)."""
-        custom = self.keyword_zoom_settings.get("keywords") or []
+        """Resolve the active keyword set (custom config overrides defaults).
+
+        Checks the caption-highlight keywords first, then the zoom keywords,
+        and finally the built-in emphasis defaults. The two features share a
+        vocabulary so a single list configures both.
+        """
+        custom = []
+        for src in (self.keyword_highlight_settings, self.keyword_zoom_settings):
+            if src:
+                custom.extend(src.get("keywords") or [])
         words = [w.strip().lower() for w in custom if w and w.strip()]
         return set(words) if words else set(self._KEYWORD_ZOOM_DEFAULTS)
 
@@ -4810,8 +4940,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Generate TTS audio (10% progress)
         progress_callback(0.1)
         try:
-            tts_kwargs = self._build_tts_kwargs(hook_text)
-            tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
+            if getattr(self, "tts_provider", "openai") == "elevenlabs":
+                audio_bytes = self._generate_tts_elevenlabs(hook_text)
+            else:
+                tts_kwargs = self._build_tts_kwargs(hook_text)
+                tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
+                audio_bytes = tts_response.content
         except APIConnectionError as e:
             self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
             raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
@@ -4835,7 +4969,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         tts_file = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False).name
         with open(tts_file, 'wb') as f:
-            f.write(tts_response.content)
+            f.write(audio_bytes)
         
         progress_callback(0.2)
         
@@ -5279,6 +5413,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         # Burn subtitles into video using GPU/CPU encoder
         ass_path_escaped = ass_file.replace('\\', '/').replace(':', '\\:')
+        try:
+            from caption_templates import get_fonts_dir
+            fonts_dir_escaped = get_fonts_dir().replace('\\', '/').replace(':', '\\:')
+        except Exception:
+            fonts_dir_escaped = None
         
         # Get video duration for progress
         probe_cmd = [self.ffmpeg_path, "-i", input_path, "-f", "null", "-"]
@@ -5290,10 +5429,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             video_duration = int(h) * 3600 + int(m) * 60 + float(s)
         
         encoder_args = self.get_video_encoder_args()
+        ass_filter = f"ass='{ass_path_escaped}'"
+        if fonts_dir_escaped:
+            ass_filter += f":fontsdir='{fonts_dir_escaped}'"
         cmd = [
             self.ffmpeg_path, "-y",
             "-i", input_path,
-            "-vf", f"ass='{ass_path_escaped}'",
+            "-vf", ass_filter,
             *encoder_args,
             "-c:a", "copy",
             "-progress", "pipe:1",

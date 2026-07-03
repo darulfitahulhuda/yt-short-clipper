@@ -57,6 +57,14 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
             justify="left",
         ).pack(anchor="w", pady=(0, 15))
 
+        # Load template choices up front — the preview drawn below depends on
+        # self._choices/self._keys/self.style_var already existing.
+        from caption_templates import template_choices
+        self._choices = template_choices()
+        self._keys = [k for k, _ in self._choices]
+        self._display_names = [n for _, n in self._choices]
+        self.style_var = ctk.StringVar(value=self._display_names[0])
+
         body = ctk.CTkFrame(self.content, fg_color="transparent")
         body.pack(fill="both", expand=True)
 
@@ -86,13 +94,8 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
         ctk.CTkLabel(controls, text="Caption Style",
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 5))
 
-        from caption_templates import template_choices, get_template
-        self._choices = template_choices()
-        self._keys = [k for k, _ in self._choices]
-        display_names = [n for _, n in self._choices]
-        self.style_var = ctk.StringVar(value=display_names[0])
         self.style_menu = ctk.CTkOptionMenu(
-            controls, values=display_names, variable=self.style_var,
+            controls, values=self._display_names, variable=self.style_var,
             command=lambda _v: self._on_template_change(),
             height=36,
         )
@@ -104,6 +107,25 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
             text_color="gray", wraplength=320, justify="left", anchor="w",
         )
         self.desc_label.pack(fill="x", pady=(0, 12))
+
+        # Font family override
+        ctk.CTkLabel(controls, text="Font",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", pady=(0, 5))
+        ctk.CTkLabel(
+            controls,
+            text="'Auto (Bold)' picks the template's own font. Anton and\n"
+                 "Montserrat Black are bundled with the app and always work.",
+            font=ctk.CTkFont(size=10), text_color="gray", justify="left",
+        ).pack(anchor="w", pady=(0, 5))
+        from caption_templates import BUNDLED_FONTS
+        self._font_choices = ["Auto (Bold)"] + list(BUNDLED_FONTS.keys())
+        self.font_var = ctk.StringVar(value=self._font_choices[0])
+        self.font_menu = ctk.CTkOptionMenu(
+            controls, values=self._font_choices, variable=self.font_var,
+            command=lambda _v: self._draw_preview(),
+            height=36,
+        )
+        self.font_menu.pack(fill="x", pady=(0, 12))
 
         # Chunk size slider
         ctk.CTkLabel(controls, text="Words per line (chunk size)",
@@ -160,7 +182,8 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
         outline_hex = "#000000"
 
         words = _SAMPLE_WORDS
-        font_family = "Arial"
+        font_choice = getattr(self, "font_var", None).get() if hasattr(self, "font_var") else "Auto (Bold)"
+        font_family = font_choice if font_choice != "Auto (Bold)" else "Arial"
         font_size = 26 if tpl.get("per_word_event", True) else 22
         weight = "bold" if tpl.get("bold", -1) else "normal"
 
@@ -232,6 +255,7 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
             idx = self._keys.index("pop")
             self.style_var.set(self._choices[idx][1])
         self.chunk_var.set(3)
+        self.font_var.set(self._font_choices[0])
         self._update_chunk_label()
         self._on_template_change()
 
@@ -250,6 +274,11 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
         cs = ct.get("chunk_size")
         if cs:
             self.chunk_var.set(int(cs))
+        font_override = ct.get("font_override", "auto")
+        if font_override and font_override != "auto" and font_override in self._font_choices:
+            self.font_var.set(font_override)
+        else:
+            self.font_var.set(self._font_choices[0])
         self._update_chunk_label()
         self._on_template_change()
 
@@ -257,9 +286,12 @@ class CaptionStyleSettingsSubPage(BaseSettingsSubPage):
         cfg = self._cfg()
         cfg.setdefault("advanced_tools", {})
         idx = self._safe_idx()
+        font_choice = self.font_var.get()
+        font_override = "auto" if font_choice == self._font_choices[0] else font_choice
         cfg["advanced_tools"]["caption_template"] = {
             "name": self._keys[idx],
             "chunk_size": int(self.chunk_var.get()),
+            "font_override": font_override,
         }
         if self.on_save_callback:
             self.on_save_callback(cfg)

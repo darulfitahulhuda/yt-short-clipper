@@ -1242,6 +1242,7 @@ class YTShortClipperApp(ctk.CTk):
             core.caption_template_name = ct.get("name", "capcut")
             cs = ct.get("chunk_size")
             core.caption_chunk_size = int(cs) if cs else None
+            core.caption_font_override = ct.get("font_override", "auto")
         except Exception:
             pass
         return core
@@ -1294,6 +1295,7 @@ class YTShortClipperApp(ctk.CTk):
                 ai_providers=self.config.get("ai_providers"),
                 subtitle_language=subtitle_lang,
                 keyword_zoom_settings=self.config.get("keyword_zoom", {}),
+                keyword_highlight_settings=self.config.get("keyword_highlight", {}),
                 log_callback=log_with_debug,
                 progress_callback=lambda s, p: self.after(0, lambda: self.update_progress(s, p)),
                 token_callback=lambda a, b, c, d: self.after(0, lambda: self.update_tokens(a, b, c, d)),
@@ -1794,6 +1796,7 @@ class YTShortClipperApp(ctk.CTk):
                 ai_providers=self.config.get("ai_providers"),
                 subtitle_language="id",
                 keyword_zoom_settings=self.config.get("keyword_zoom", {}),
+                keyword_highlight_settings=self.config.get("keyword_highlight", {}),
                 progress_callback=lambda s, p: self.after(0, lambda: self.update_clipping_progress(s, p)),
                 token_callback=lambda a, b, c, d: None,
                 cancel_check=lambda: self.cancelled
@@ -1933,6 +1936,7 @@ class YTShortClipperApp(ctk.CTk):
                 ai_providers=self.config.get("ai_providers"),
                 subtitle_language="id",  # Already downloaded
                 keyword_zoom_settings=self.config.get("keyword_zoom", {}),
+                keyword_highlight_settings=self.config.get("keyword_highlight", {}),
                 progress_callback=lambda s, p: self.after(0, lambda: self.update_clipping_progress(s, p)),
                 token_callback=lambda a, b, c, d: None,  # No token tracking for clipping
                 cancel_check=lambda: self.cancelled
