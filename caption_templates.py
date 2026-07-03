@@ -264,7 +264,23 @@ def build_style_line(t: Dict[str, Any]) -> str:
     )
 
 
-def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int) -> str:
+def _is_emphasis_word(word: str, keywords: set, number_re) -> bool:
+    """True if a caption word is an emphasis/curiosity token worth highlighting."""
+    if not word:
+        return False
+    # Strip leading/trailing punctuation for matching
+    core = word.strip(".,!?\"'()[]{}:;-—–…")
+    if not core:
+        return False
+    low = core.lower()
+    if low in keywords:
+        return True
+    # Numeric emphasis ("5juta", "30%", etc.) even when glued to a unit
+    return bool(number_re.search(low))
+
+
+def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int,
+                     emphasis_words: Optional[set] = None) -> str:
     """Build the per-chunk ASS dialogue text for a template.
 
     For per_word_event templates, the active word is recoloured to `active_colour`
@@ -274,10 +290,28 @@ def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int) -> st
     When ``t['pop']`` is true, the active word also gets a bounce scale
     animation (overshoot then settle) via ASS ``\\t`` transform tags so it pops
     in sync with the spoken word — the modern TikTok/Reels look.
+
+    Emphasis highlight: when ``emphasis_words`` is provided, any word in the
+    chunk that is an emphasis/curiosity token (keyword or number) is styled
+    with the emphasis colour so it stands out even when it isn't the
+    currently-spoken active word. This mirrors the Opus Clip "auto keyword
+    highlight" effect.
     """
+    import re as _re
+
     upper = t.get("upper_case", True)
     active = t.get("active_colour", "&H00FFFF&")
     extra = t.get("event_tags", "")
+
+    # Emphasis styling config (Content-Quality Feature #2: keyword highlight)
+    emph_cfg = t.get("emphasis") or {}
+    emph_enabled = emph_cfg.get("enabled", True) and emphasis_words is not None
+    emph_colour = emph_cfg.get("colour", "&H0000BFFF&")   # deep orange (BGR)
+    emph_bold = emph_cfg.get("bold", True)
+    number_re = _re.compile(
+        r"\b\d+(?:[.,]\d+)?\s*(?:%|persen|juta|miliar|milyar|ribu|kali|tahun|jam|menit|detik)\b",
+        _re.IGNORECASE,
+    )
 
     # Pre-build the bounce transform block for the active word (modern "pop")
     pop_block = ""
@@ -300,11 +334,23 @@ def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int) -> st
         fade = t.get("fade_in", 0)
         fade_tag = f"{{\\fad({int(fade)},0)}}" if fade and active_idx < 0 else ""
         prefix = "{" + extra + "}" if extra else ""
+        # Emphasis can still apply on chunk-only templates (bold/colour keywords)
+        if emph_enabled:
+            parts = []
+            for w in words:
+                wt = fmt(w)
+                if _is_emphasis_word(w, emphasis_words, number_re):
+                    tag = "\\b1" if emph_bold else ""
+                    parts.append(f"{{{tag}\\c{emph_colour}}}{wt}{{\\r}}")
+                else:
+                    parts.append(wt)
+            return fade_tag + prefix + " ".join(parts)
         return fade_tag + prefix + " ".join(fmt(w) for w in words)
 
     parts = []
     for k, w in enumerate(words):
         wt = fmt(w)
+        is_emph = emph_enabled and _is_emphasis_word(w, emphasis_words, number_re)
         if k == active_idx:
             if t.get("active_box_colour"):
                 # Boxed active word (karaoke / bouncy) with optional bounce
@@ -315,6 +361,11 @@ def build_event_text(t: Dict[str, Any], words: List[str], active_idx: int) -> st
                 )
             else:
                 parts.append(f"{{{pop_block}\\c{active}}}{wt}{{\\r}}")
+        elif is_emph:
+            # Emphasis keyword that isn't the currently active word:
+            # colour it + bold so it pops throughout the chunk.
+            tag = "\\b1" if emph_bold else ""
+            parts.append(f"{{{tag}\\c{emph_colour}}}{wt}{{\\r}}")
         else:
             parts.append(wt)
     out = "{" + extra + "}" if extra else ""

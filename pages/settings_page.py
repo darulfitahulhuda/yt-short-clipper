@@ -78,6 +78,7 @@ class SettingsPage(ctk.CTkFrame):
         self._create_setting_card(cards_frame, 1, 3, "🎬", "Repliz", "Repliz integration", "repliz")
         self._create_setting_card(cards_frame, 2, 3, "📺", "YouTube API", "YouTube OAuth", "youtube_api")
         self._create_setting_card(cards_frame, 2, 2, "📘", "Facebook API", "Facebook Reels OAuth", "facebook_api")
+        self._create_setting_card(cards_frame, 2, 1, "🔍", "Auto-Zoom", "Zoom on emphasis words", "keyword_zoom")
 
         # Row 3: About, Auto SEO
         self._create_setting_card(cards_frame, 2, 0, "ℹ️", "About", "App info & updates", "about")
@@ -162,6 +163,9 @@ class SettingsPage(ctk.CTkFrame):
         elif page_key == "auto_seo":
             from pages.settings.auto_seo_settings import AutoSEOSettingsSubPage
             AutoSEOSettingsSubPage(self.container, self.config, self._on_settings_saved, self.create_main_page)
+        elif page_key == "keyword_zoom":
+            from pages.settings.keyword_zoom_settings import KeywordZoomSettingsSubPage
+            KeywordZoomSettingsSubPage(self.container, self.config, self._on_settings_saved, self.create_main_page)
     
     def _on_settings_saved(self, updated_config):
         """Handle settings saved from sub-page"""

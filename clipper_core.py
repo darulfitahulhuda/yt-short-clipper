@@ -102,6 +102,8 @@ class AutoClipperCore:
         mediapipe_settings: dict = None,
         ai_providers: dict = None,
         subtitle_language: str = "id",
+        keyword_zoom_settings: dict = None,
+        keyword_highlight_settings: dict = None,
         log_callback=None,
         progress_callback=None,
         token_callback=None,
@@ -178,6 +180,30 @@ class AutoClipperCore:
             "center_weight": 0.3
         }
         self.subtitle_language = subtitle_language
+        # Auto-zoom on keyword: punch-in the crop when emphasis/curiosity
+        # words are spoken. Driven by SRT segment timestamps (available before
+        # the portrait pass, unlike Whisper word timestamps).
+        self.keyword_zoom_settings = keyword_zoom_settings or {
+            "enabled": False,
+            "zoom_factor": 1.3,
+            "zoom_in": 0.4,
+            "zoom_out": 0.5,
+            "min_gap": 2.5,
+            "max_inserts": 8,
+            "anchor_y": 0.40,
+            "keywords": [],
+        }
+        # Path to the session SRT (set by caller before process_clip) so the
+        # portrait pass can detect keywords and build a zoom timeline.
+        self.srt_path = None
+        # Caption keyword highlight: bold + colour emphasis/curiosity words in
+        # the burned subtitles (Opus-Clip-style auto keyword emphasis).
+        self.keyword_highlight_settings = keyword_highlight_settings or {
+            "enabled": True,
+            "bold": True,
+            "colour": "&H0000BFFF&",   # deep orange (BGR, ASS format)
+            "keywords": [],            # empty = reuse zoom keyword defaults
+        }
         self.log = log_callback or print
         self.set_progress = progress_callback or (lambda s, p: None)
         self.report_tokens = token_callback or (lambda gi, go, w, t: None)
@@ -423,8 +449,9 @@ class AutoClipperCore:
                 frame = cv2.resize(frame, (self.w, self.h), interpolation=cv2.INTER_LANCZOS4)
             try:
                 self.proc.stdin.write(frame.tobytes())
+                return True
             except (BrokenPipeError, ValueError):
-                pass
+                return False
 
         def release(self):
             try:
@@ -2733,8 +2760,12 @@ Transcript:
             return
         clip_progress("Converting to portrait...", current_step, 0)
         portrait_file = clip_dir / "temp_portrait.mp4"
+        # Pass highlight so the portrait pass can build a keyword-zoom timeline
+        # from the session SRT (None when the feature is disabled).
+        zoom_highlight = highlight if self.keyword_zoom_settings.get("enabled") else None
         self.convert_to_portrait_with_progress(str(landscape_file), str(portrait_file), 
-            lambda p: clip_progress("Converting to portrait...", current_step, p))
+            lambda p: clip_progress("Converting to portrait...", current_step, p),
+            zoom_highlight=zoom_highlight)
         self.log("  ✓ Portrait conversion")
         current_step += 1
         
@@ -3127,7 +3158,7 @@ Transcript:
 
         # First pass: analyze frames with MediaPipe (shared audio-gated helper)
         self.log("  Pass 1: Analyzing lip movements + audio activity...")
-        crop_positions, face_activities = self._mediapipe_analyze_pass1(
+        crop_positions, face_activities, _face_y = self._mediapipe_analyze_pass1(
             cap, orig_w, orig_h, total_frames, crop_w, center_weight, audio_env
         )
 
@@ -3383,6 +3414,7 @@ Transcript:
 
         crop_positions = []
         face_activities = []
+        face_y_positions = []
         frame_count = 0
         last_log_time = 0
         import time
@@ -3422,6 +3454,7 @@ Transcript:
             min_tracking_confidence=0.5
         ) as face_mesh:
             last_good_face_x = None
+            best_face_y = 0.0
             no_face_count = 0
 
             while True:
@@ -3467,6 +3500,7 @@ Transcript:
 
                         faces_data.append({
                             "x": face_x,
+                            "y": face_y,
                             "activity": gated,
                             "combined": combined,
                         })
@@ -3474,6 +3508,7 @@ Transcript:
                     if faces_data:
                         best = max(faces_data, key=lambda f: f["combined"])
                         best_face_x = best["x"]
+                        best_face_y = best["y"]
                         max_activity = best["activity"]
                         last_good_face_x = best_face_x
                         no_face_count = 0
@@ -3486,6 +3521,7 @@ Transcript:
                 crop_x = max(0, min(crop_x, orig_w - crop_w))
                 crop_positions.append(crop_x)
                 face_activities.append(max_activity)
+                face_y_positions.append(best_face_y)
 
                 frame_count += 1
 
@@ -3502,7 +3538,7 @@ Transcript:
                         self.log(msg)
                     last_log_time = current_time
 
-        return crop_positions, face_activities
+        return crop_positions, face_activities, face_y_positions
 
     def _stabilize_positions_with_activity(self, positions, activities, min_shot_duration,
                                            switch_threshold, audio_env=None):
@@ -4119,25 +4155,235 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             
             raise Exception(f"FFmpeg process failed:\n{error_summary}")
     
-    def convert_to_portrait_with_progress(self, input_path: str, output_path: str, progress_callback):
+    # ------------------------------------------------------------------
+    # Auto-zoom on keyword
+    # ------------------------------------------------------------------
+    # Default Indonesian emphasis / curiosity / emotion triggers. When any of
+    # these appear in a spoken segment, the crop punches in to draw attention.
+    _KEYWORD_ZOOM_DEFAULTS = [
+        "rahasia", "fakta", "penting", "bahaya", "ternyata", "nyatanya",
+        "gila", "wow", "aneh", "misteri", "mengerikan", "mencekam", "seram",
+        "terbesar", "termahal", "termurah", "tercepat", "terbaik", "terburuk",
+        "tertinggi", "mustahil", "ajaib", "mengejutkan", "kaget", "terkejut",
+        "jangan", "waspada", "perhatian", "ingat", "buktinya", "aslinya",
+        "sebenarnya", "kenyataannya", "tidak", "dilarang", "terlarang",
+        "kenapa", "mengapa", "bagaimana", "siapa", "kapan",
+    ]
+
+    def _get_keyword_set(self) -> set:
+        """Resolve the active keyword set (custom config overrides defaults)."""
+        custom = self.keyword_zoom_settings.get("keywords") or []
+        words = [w.strip().lower() for w in custom if w and w.strip()]
+        return set(words) if words else set(self._KEYWORD_ZOOM_DEFAULTS)
+
+    def _build_clip_transcript_segments(self, highlight: dict):
+        """Parse the session SRT and return the segments that fall inside the
+        clip's time range, with timestamps rebased to clip-local seconds.
+
+        Returns a list of dicts: ``{"start": float_sec, "end": float_sec,
+        "text": str}``, or ``[]`` when no SRT is available.
+        """
+        srt_path = getattr(self, "srt_path", None)
+        if not srt_path or not Path(srt_path).exists():
+            return []
+
+        clip_start = self.parse_timestamp(highlight["start_time"])
+        clip_end = self.parse_timestamp(highlight["end_time"])
+
+        segments = []
+        try:
+            with open(srt_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            return []
+
+        # Match each SRT block: idx \n start --> end \n text
+        for m in re.finditer(
+            r"(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*\n(.*?)(?=\n\s*\d+\s*\n|\Z)",
+            content, flags=re.DOTALL,
+        ):
+            seg_start = self.parse_timestamp(m.group(1).replace(",", "."))
+            seg_end = self.parse_timestamp(m.group(2).replace(",", "."))
+            text = re.sub(r"\s+", " ", m.group(3)).strip()
+            if not text:
+                continue
+            # Keep segments overlapping the clip window
+            if seg_end < clip_start or seg_start > clip_end:
+                continue
+            local_start = max(0.0, seg_start - clip_start)
+            local_end = min(clip_end - clip_start, seg_end - clip_start)
+            if local_end <= local_start:
+                continue
+            segments.append({"start": local_start, "end": local_end, "text": text})
+        return segments
+
+    def _detect_keyword_events(self, segments, fps, total_frames, settings):
+        """Return a list of zoom events (frame ranges) triggered by keywords.
+
+        Each event: ``{"start_frame": int, "peak_frame": int, "end_frame": int}``.
+        Events are de-duplicated by ``min_gap`` and capped at ``max_inserts``.
+        """
+        if not segments:
+            return []
+
+        keywords = self._get_keyword_set()
+        # Patterns: numbers with units, or all-caps emphasis tokens
+        num_re = re.compile(
+            r"\b\d+(?:[.,]\d+)?\s*(?:%|persen|juta|miliar|milyar|ribu|kali|tahun|jam|menit|detik)\b",
+            re.IGNORECASE,
+        )
+
+        raw = []
+        for seg in segments:
+            low = seg["text"].lower()
+            hit = any(kw in low for kw in keywords) or bool(num_re.search(low))
+            if not hit:
+                continue
+            start_f = int(seg["start"] * fps)
+            end_f = int(seg["end"] * fps)
+            # Peak at the middle of the segment for a natural hold
+            peak_f = (start_f + end_f) // 2
+            raw.append((start_f, peak_f, end_f))
+
+        if not raw:
+            return []
+
+        raw.sort()
+        min_gap_frames = int(settings.get("min_gap", 2.5) * fps)
+        max_inserts = int(settings.get("max_inserts", 8))
+
+        events = []
+        last_end = -10 ** 9
+        for start_f, peak_f, end_f in raw:
+            if start_f - last_end < min_gap_frames:
+                continue  # too close to previous event
+            if start_f >= total_frames:
+                break
+            events.append({
+                "start_frame": max(0, start_f),
+                "peak_frame": min(total_frames - 1, peak_f),
+                "end_frame": min(total_frames - 1, end_f),
+            })
+            last_end = end_f
+            if len(events) >= max_inserts:
+                break
+        return events
+
+    def _build_zoom_timeline(self, events, total_frames, fps, settings):
+        """Convert zoom events into a per-frame zoom-factor list (1.0 = idle)."""
+        levels = [1.0] * total_frames
+        if not events or total_frames <= 0:
+            return levels
+
+        peak = float(settings.get("zoom_factor", 1.3))
+        in_frames = max(1, int(settings.get("zoom_in", 0.4) * fps))
+        out_frames = max(1, int(settings.get("zoom_out", 0.5) * fps))
+
+        def ease(t):
+            # smoothstep ease-in/out
+            return t * t * (3 - 2 * t)
+
+        for ev in events:
+            s, p, e = ev["start_frame"], ev["peak_frame"], ev["end_frame"]
+            # Ramp up over at most in_frames, then hold at peak until end.
+            up_end = min(p, s + in_frames)
+            up_len = max(1, up_end - s)
+            for f in range(s, up_end + 1):
+                if f >= total_frames:
+                    break
+                t = ease(min(1.0, (f - s) / up_len))
+                levels[f] = max(levels[f], 1.0 + (peak - 1.0) * t)
+            # Hold at peak until the event end
+            for f in range(up_end + 1, e + 1):
+                if f >= total_frames:
+                    break
+                levels[f] = max(levels[f], peak)
+            # Ramp down after the event end
+            down_len = max(1, min(out_frames, max(1, total_frames - 1 - e)))
+            for f in range(e + 1, min(total_frames, e + 1 + down_len)):
+                t = ease(min(1.0, (f - e) / down_len))
+                levels[f] = max(levels[f], peak - (peak - 1.0) * t)
+        return levels
+
+    @staticmethod
+    def _smooth_zoom(levels, alpha=0.25):
+        """EMA smoothing so the zoom factor doesn't jitter between frames."""
+        if len(levels) <= 1:
+            return levels
+        out = [levels[0]]
+        for v in levels[1:]:
+            out.append(out[-1] * (1 - alpha) + v * alpha)
+        return out
+
+    def _build_keyword_zoom_timeline(self, highlight, total_frames, fps):
+        """End-to-end: SRT segments -> keyword events -> smoothed zoom levels.
+
+        Returns ``None`` when the feature is disabled or no SRT/keywords match
+        (the caller then skips zoom entirely, preserving current behaviour).
+        """
+        s = self.keyword_zoom_settings
+        if not s.get("enabled"):
+            return None
+        segments = self._build_clip_transcript_segments(highlight)
+        if not segments:
+            return None
+        events = self._detect_keyword_events(segments, fps, total_frames, s)
+        if not events:
+            return None
+        self.log(f"  🔍 Keyword zoom: {len(events)} emphasis moment(s) detected")
+        timeline = self._build_zoom_timeline(events, total_frames, fps, s)
+        return self._smooth_zoom(timeline)
+
+    def _crop_with_zoom(self, frame, crop_x, crop_w, crop_h, orig_w, orig_h,
+                        out_w, out_h, zoom, face_y, anchor_y):
+        """Crop the 9:16 window, optionally punching in by ``zoom`` around the
+        tracked face center (``face_y``) or a vertical ``anchor_y`` fallback.
+
+        Returns the LANCZOS-upscaled frame ready for writing.
+        """
+        if zoom <= 1.001:
+            cx = max(0, min(crop_x, orig_w - crop_w))
+            cropped = frame[0:crop_h, cx:cx + crop_w]
+            return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+
+        # Shrink the crop window by the zoom factor (keeps 9:16 aspect).
+        # For zoom >= 1.0 the new window is always <= the frame, so frame
+        # bounds are respected via the clamp below.
+        new_w = max(2, int(crop_w / zoom))
+        new_h = max(2, int(crop_h / zoom))
+
+        # Horizontal center on the tracked face (same center the crop_x implies).
+        center_x = crop_x + crop_w / 2.0
+        # Vertical center on the face if known, else a configurable anchor.
+        center_y = face_y if (face_y and face_y > 0) else orig_h * anchor_y
+
+        zx = int(center_x - new_w / 2.0)
+        zy = int(center_y - new_h / 2.0)
+        zx = max(0, min(zx, orig_w - new_w))
+        zy = max(0, min(zy, orig_h - new_h))
+
+        cropped = frame[zy:zy + new_h, zx:zx + new_w]
+        return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+
+    def convert_to_portrait_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None):
         """Convert landscape to 9:16 portrait with speaker tracking and progress (router method)"""
         try:
             if self.face_tracking_mode == "mediapipe":
                 self.log("  Using MediaPipe (Active Speaker Detection)")
-                return self.convert_to_portrait_mediapipe_with_progress(input_path, output_path, progress_callback)
+                return self.convert_to_portrait_mediapipe_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
             else:
                 self.log("  Using OpenCV (Fast Mode)")
-                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback)
+                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
         except Exception as e:
             # Fallback to OpenCV if MediaPipe fails
             if self.face_tracking_mode == "mediapipe":
                 self.log(f"  ⚠ MediaPipe failed: {e}")
                 self.log("  Falling back to OpenCV mode...")
-                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback)
+                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
             else:
                 raise
     
-    def convert_to_portrait_opencv_with_progress(self, input_path: str, output_path: str, progress_callback):
+    def convert_to_portrait_opencv_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None):
         """Convert landscape to 9:16 portrait with speaker tracking and progress (OpenCV)"""
         
         self.log("[DEBUG] Starting portrait conversion...")
@@ -4163,6 +4409,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             cap.release()
             raise Exception(f"Invalid video properties: {total_frames} frames, {fps} fps")
         
+        # Build keyword-zoom timeline (None when disabled/no SRT/no keyword hits)
+        if zoom_highlight and not keyword_zoom_levels:
+            keyword_zoom_levels = self._build_keyword_zoom_timeline(zoom_highlight, total_frames, fps)
+        
         # Calculate crop dimensions
         target_ratio = 9 / 16
         crop_w = int(orig_h * target_ratio)
@@ -4179,7 +4429,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         sys.stdout.flush()
         
         crop_positions = []
+        face_y_positions = []  # tracked face center Y (for keyword-zoom centering)
         current_target = orig_w / 2
+        current_face_y = 0.0
         frame_count = 0
         last_log_time = 0
         import time
@@ -4201,10 +4453,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 # Find largest face
                 largest = max(faces, key=lambda f: f[2] * f[3])
                 current_target = largest[0] + largest[2] / 2
+                current_face_y = largest[1] + largest[3] / 2
             
             crop_x = int(current_target - crop_w / 2)
             crop_x = max(0, min(crop_x, orig_w - crop_w))
             crop_positions.append(crop_x)
+            face_y_positions.append(current_face_y)
             
             frame_count += 1
             
@@ -4266,8 +4520,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             last_frame_time = current_time  # Update watchdog timer
             
             crop_x = crop_positions[frame_idx] if frame_idx < len(crop_positions) else crop_positions[-1]
-            cropped = frame[0:crop_h, crop_x:crop_x+crop_w]
-            resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+            zoom = 1.0
+            face_y = 0.0
+            if keyword_zoom_levels:
+                zoom = keyword_zoom_levels[frame_idx] if frame_idx < len(keyword_zoom_levels) else keyword_zoom_levels[-1]
+                face_y = face_y_positions[frame_idx] if frame_idx < len(face_y_positions) else 0.0
+            resized = self._crop_with_zoom(
+                frame, crop_x, crop_w, crop_h, orig_w, orig_h,
+                out_w, out_h, zoom, face_y,
+                self.keyword_zoom_settings.get("anchor_y", 0.40),
+            )
             
             # Write frame with error checking
             success = out.write(resized)
@@ -4350,7 +4612,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             print(f"[WARNING] Failed to cleanup temp video: {e}")
             sys.stdout.flush()
     
-    def convert_to_portrait_mediapipe_with_progress(self, input_path: str, output_path: str, progress_callback):
+    def convert_to_portrait_mediapipe_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None):
         """Convert landscape to 9:16 portrait with active speaker detection and progress (MediaPipe)"""
         
         # Initialize MediaPipe
@@ -4377,6 +4639,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             cap.release()
             raise Exception(f"Invalid video properties: {total_frames} frames, {fps} fps")
         
+        # Build keyword-zoom timeline (None when disabled/no SRT/no keyword hits)
+        if zoom_highlight and not keyword_zoom_levels:
+            keyword_zoom_levels = self._build_keyword_zoom_timeline(zoom_highlight, total_frames, fps)
+        
         # Calculate crop dimensions
         target_ratio = 9 / 16
         crop_w = int(orig_h * target_ratio)
@@ -4397,7 +4663,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         print("[DEBUG] Pass 1: Analyzing lip movements + audio activity with MediaPipe...")
         sys.stdout.flush()
 
-        crop_positions, face_activities = self._mediapipe_analyze_pass1(
+        crop_positions, face_activities, face_y_positions = self._mediapipe_analyze_pass1(
             cap, orig_w, orig_h, total_frames, crop_w, center_weight, audio_env,
             progress_callback=progress_callback,
         )
@@ -4456,8 +4722,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             last_frame_time = current_time
             
             crop_x = crop_positions[frame_idx] if frame_idx < len(crop_positions) else crop_positions[-1]
-            cropped = frame[0:crop_h, crop_x:crop_x+crop_w]
-            resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+            zoom = 1.0
+            face_y = 0.0
+            if keyword_zoom_levels:
+                zoom = keyword_zoom_levels[frame_idx] if frame_idx < len(keyword_zoom_levels) else keyword_zoom_levels[-1]
+                face_y = face_y_positions[frame_idx] if frame_idx < len(face_y_positions) else 0.0
+            resized = self._crop_with_zoom(
+                frame, crop_x, crop_w, crop_h, orig_w, orig_h,
+                out_w, out_h, zoom, face_y,
+                self.keyword_zoom_settings.get("anchor_y", 0.40),
+            )
             
             success = out.write(resized)
             if not success:
@@ -5534,6 +5808,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     or saved_info.get("channel_name")
                     or ""
                 )
+                # Restore SRT path so keyword-zoom can detect emphasis moments.
+                saved_srt = saved_session.get("srt_path")
+                if saved_srt:
+                    self.srt_path = saved_srt
                 self.log(f"  Channel name: {self.channel_name or '(none)'}")
             except Exception as e:
                 self.log(f"  Warning: Could not read session data for channel name: {e}")
