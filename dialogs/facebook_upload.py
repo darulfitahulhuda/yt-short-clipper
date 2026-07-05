@@ -30,7 +30,11 @@ class FacebookUploadDialog(ctk.CTkToplevel):
 
         self.set_dialog_icon()
         self.create_ui()
-        self.generate_seo_metadata()
+        existing = self._load_existing_seo()
+        if existing:
+            self.set_metadata(existing)
+        else:
+            self.generate_seo_metadata()
 
     def set_dialog_icon(self):
         """Set dialog icon to match main window."""
@@ -132,18 +136,49 @@ class FacebookUploadDialog(ctk.CTkToplevel):
         self.desc_count.configure(text=f"{count} chars")
 
     def _load_pages(self):
-        """Populate the page dropdown from the saved token."""
+        """Populate the page dropdown from the saved token (config/env).
+
+        Non-blocking: shows the cached page immediately, then resolves the real
+        page name via the Graph API in a background thread.
+        """
         def do_load():
             try:
                 from facebook_uploader import FacebookUploader
                 fb = FacebookUploader()
-                if fb.is_authenticated():
-                    pages = (fb.token or {}).get("pages", [])
-                    active = (fb.token or {}).get("page_id")
+                if not fb.is_authenticated():
+                    self.after(0, lambda: self.page_menu.configure(values=["Not connected"]))
+                    return
+                # get_cached_page() populates fb.token["pages"] (env/config path
+                # leaves it empty after is_authenticated() alone).
+                page = fb.get_cached_page()
+                pages = (fb.token or {}).get("pages", [])
+                active = (fb.token or {}).get("page_id")
+                if pages:
                     self.after(0, lambda: self._set_pages(pages, active))
-                else:
-                    self.after(0, lambda: self.page_menu.configure(
-                        values=["Not connected"], ))
+
+                # Resolve the real page name in the background so the dropdown
+                # shows "D Clips" instead of the "Facebook Page" placeholder.
+                creds = fb._active_page_creds()
+                if creds and creds.get("token"):
+                    token = creds["token"]
+                    page_id = creds.get("id", "")
+                    try:
+                        from facebook_uploader import GRAPH_BASE
+                        import requests
+                        url = f"{GRAPH_BASE}/{page_id}" if page_id else f"{GRAPH_BASE}/me"
+                        r = requests.get(url, params={"fields": "id,name",
+                                                      "access_token": token}, timeout=15)
+                        if r.status_code == 200:
+                            b = r.json()
+                            resolved = [{
+                                "id": b.get("id", page_id),
+                                "name": b.get("name", "Facebook Page"),
+                                "access_token": token,
+                            }]
+                            self.after(0, lambda: self._set_pages(
+                                resolved, resolved[0]["id"]))
+                    except Exception:
+                        pass
             except Exception:
                 self.after(0, lambda: self.page_menu.configure(values=["Not connected"]))
         threading.Thread(target=do_load, daemon=True).start()
@@ -157,6 +192,23 @@ class FacebookUploadDialog(ctk.CTkToplevel):
         idx = next((i for i, p in enumerate(pages) if p["id"] == active_id), 0)
         self.page_menu.set(names[idx])
         self._pages = pages
+
+    def _load_existing_seo(self):
+        """Load previously saved SEO from data.json, if any."""
+        try:
+            data_file = self.clip['folder'] / "data.json"
+            if data_file.exists():
+                with open(data_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if data.get('facebook_title'):
+                    return {
+                        'title': data['facebook_title'],
+                        'description': data.get('facebook_description', ''),
+                        'tags': data.get('facebook_tags', []),
+                    }
+        except Exception:
+            pass
+        return None
 
     def generate_seo_metadata(self):
         """Generate SEO-optimized title and description using GPT."""

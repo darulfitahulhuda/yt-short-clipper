@@ -10,15 +10,19 @@ from tkinter import messagebox
 class HighlightSelectionPage(ctk.CTkFrame):
     """Page for selecting highlights to process"""
     
-    def __init__(self, parent, on_back_callback, on_process_callback):
+    def __init__(self, parent, on_back_callback, on_process_callback, config=None):
         super().__init__(parent)
         self.on_back = on_back_callback
         self.on_process = on_process_callback
+        self.config = config
         
         self.highlights = []
         self.session_dir = None
         self.checkboxes = []
         self.checkbox_vars = []
+        self.custom_audio_paths = {}
+        self.custom_audio_frames = []
+        self.custom_audio_buttons = []
         
         self.create_ui()
     
@@ -136,6 +140,9 @@ class HighlightSelectionPage(ctk.CTkFrame):
             widget.destroy()
         self.checkboxes = []
         self.checkbox_vars = []
+        self.custom_audio_paths = {}
+        self.custom_audio_frames = []
+        self.custom_audio_buttons = []
         
         if not self.highlights:
             ctk.CTkLabel(self.list_frame, text="No highlights found",
@@ -143,7 +150,7 @@ class HighlightSelectionPage(ctk.CTkFrame):
             return
         
         # Create list items
-        for i, highlight in enumerate(self.highlights, 1):
+        for i, highlight in enumerate(self.highlights):
             # Card frame
             card = ctk.CTkFrame(self.list_frame, fg_color=("gray85", "gray20"), corner_radius=10)
             card.pack(fill="x", pady=5, padx=5)
@@ -166,7 +173,7 @@ class HighlightSelectionPage(ctk.CTkFrame):
             # Title
             title = highlight.get("title", "Untitled")
             rank = highlight.get("rank")
-            rank_prefix = f"#{rank} " if rank else f"#{i}. "
+            rank_prefix = f"#{rank} " if rank else f"#{i+1}. "
             title_label = ctk.CTkLabel(top_row, text=f"{rank_prefix}{title}", 
                 font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
             title_label.pack(side="left", fill="x", expand=True)
@@ -252,6 +259,32 @@ class HighlightSelectionPage(ctk.CTkFrame):
             
             ctk.CTkLabel(bottom_row, text=f"⏱️ {start_display} → {end_display} ({duration:.0f}s)",
                 font=ctk.CTkFont(size=10), text_color="gray", anchor="w").pack(side="left")
+
+            # Custom Hook Audio picker (per highlight)
+            custom_frame = ctk.CTkFrame(content, fg_color="transparent")
+            custom_frame.pack(fill="x", pady=(5, 0))
+            self.custom_audio_frames.append(custom_frame)
+
+            pick_btn = ctk.CTkButton(
+                custom_frame, text="🎤 Attach MP3", height=26,
+                font=ctk.CTkFont(size=10),
+                fg_color="#8e44ad", hover_color="#7d3c98",
+                command=lambda idx=i: self._pick_custom_audio(idx),
+            )
+            pick_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            self.custom_audio_buttons.append(pick_btn)
+
+            clear_btn = ctk.CTkButton(
+                custom_frame, text="✕", width=24, height=24,
+                font=ctk.CTkFont(size=9), fg_color="transparent",
+                hover_color=("gray75", "gray30"),
+                command=lambda idx=i: self._clear_custom_audio(idx),
+            )
+            clear_btn.pack(side="right")
+
+            # Store references
+            self.custom_audio_paths[i] = None
+            self._update_custom_audio_visibility()
     
     def select_all(self):
         """Select all checkboxes"""
@@ -267,9 +300,11 @@ class HighlightSelectionPage(ctk.CTkFrame):
         """Process selected highlights"""
         # Get selected highlights
         selected = []
+        selected_indices = []
         for i, var in enumerate(self.checkbox_vars):
             if var.get():
                 selected.append(self.highlights[i])
+                selected_indices.append(i)
         
         if not selected:
             messagebox.showwarning("No Selection", "Please select at least one highlight to process")
@@ -295,9 +330,59 @@ class HighlightSelectionPage(ctk.CTkFrame):
             "Video sections will be downloaded individually for each clip."):
             return
         
+        # Attach custom audio paths to selected highlights (if hook enabled)
+        if add_hook and self._custom_audio_enabled_in_config():
+            for idx in selected_indices:
+                if idx in self.custom_audio_paths and self.custom_audio_paths[idx]:
+                    self.highlights[idx]["custom_audio_path"] = self.custom_audio_paths[idx]
+
         # Call process callback with selected highlights and options
         self.on_process(selected, add_captions, add_hook)
     
+    def _custom_audio_enabled_in_config(self) -> bool:
+        """Check if the Custom Hook Audio toggle is enabled in hook_style config."""
+        if not self.config:
+            return False
+        if hasattr(self.config, "config"):
+            cfg = self.config.config
+        else:
+            cfg = self.config
+        hook_style = cfg.get("hook_style", {})
+        return bool(hook_style.get("custom_audio_enabled", True))
+
+    def _update_custom_audio_visibility(self):
+        """Show/hide custom audio picker per highlight based on hook toggle + config."""
+        enabled = self.hook_var.get() and self._custom_audio_enabled_in_config()
+        for f in self.custom_audio_frames:
+            if enabled:
+                f.pack(fill="x", pady=(5, 0)) if not f.winfo_ismapped() else None
+            else:
+                f.pack_forget() if f.winfo_ismapped() else None
+
+    def _pick_custom_audio(self, idx: int):
+        """Open file dialog to pick an MP3 file for highlight idx."""
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title=f"Select hook audio for highlight #{idx + 1}",
+            filetypes=[("Audio files", "*.mp3 *.wav *.m4a *.ogg"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+        if not Path(path).exists():
+            from tkinter import messagebox
+            messagebox.showerror("Error", "File not found.")
+            return
+        self.custom_audio_paths[idx] = path
+        name = Path(path).name
+        self.custom_audio_buttons[idx].configure(
+            text=f"📁 {name}", fg_color="#27ae60", hover_color="#2ecc71")
+
+    def _clear_custom_audio(self, idx: int):
+        """Remove the selected custom audio file for highlight idx."""
+        self.custom_audio_paths[idx] = None
+        self.custom_audio_buttons[idx].configure(
+            text="🎤 Attach MP3", fg_color="#8e44ad", hover_color="#7d3c98")
+
     def update_caption_switch_text(self):
         """Update caption switch text based on state"""
         if self.caption_var.get():
@@ -311,6 +396,7 @@ class HighlightSelectionPage(ctk.CTkFrame):
             self.hook_switch.configure(text="ON")
         else:
             self.hook_switch.configure(text="OFF")
+        self._update_custom_audio_visibility()
     
     def show_page(self, page_name: str):
         """Navigate to another page (for footer compatibility)"""

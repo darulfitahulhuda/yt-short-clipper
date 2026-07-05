@@ -2,7 +2,8 @@
 Hook Style Settings Sub-Page
 
 Lets the user customize how the hook scene at the start of each clip looks:
-font family, font color, background color, corner radius, and on-screen position.
+font family, font color, optional background color, optional stroke/outline
+color, corner radius, and on-screen position.
 """
 
 import tkinter as tk
@@ -20,12 +21,16 @@ from utils.font_scanner import (
 
 # Defaults match the previous hard-coded look (white BG, gold text, sharp corners)
 DEFAULT_FONT_COLOR = "#FFD700"
+DEFAULT_BG_ENABLED = True
 DEFAULT_BG_COLOR = "#FFFFFF"
 DEFAULT_CORNER_RADIUS = 0
+DEFAULT_STROKE_ENABLED = False
+DEFAULT_STROKE_COLOR = "#000000"
 DEFAULT_POS_X = 0.5      # horizontal center
 DEFAULT_POS_Y = 0.333    # 1/3 from top (matches the old start_y = height // 3)
 DEFAULT_FONT_SIZE = 0.054  # ~58 / 1080, expressed as fraction of video width
 DEFAULT_TTS_SPEED = 1.0   # hook voice speech speed (1.0 = normal)
+DEFAULT_CUSTOM_AUDIO_ENABLED = True  # Allow custom MP3 per-clip
 
 
 class HookStyleSettingsSubPage(BaseSettingsSubPage):
@@ -45,8 +50,8 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.drag_offset_y = 0
 
         # Canvas item ids (so we can delete + redraw cleanly)
-        self.bg_item = None
-        self.text_item = None
+        self.text_items_list = []
+        self.main_text_item = None
 
         super().__init__(parent, "Hook Style", on_back_callback)
 
@@ -162,62 +167,28 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         # === Card: Colors ===
         color_card = self._card(controls, "\U0001F3A8  Colors")
 
-        color_cols = ctk.CTkFrame(color_card, fg_color="transparent")
-        color_cols.pack(fill="x", padx=15, pady=(0, 14))
-        color_cols.grid_columnconfigure(0, weight=1)
-        color_cols.grid_columnconfigure(1, weight=1)
+        # Text color (always on)
+        self._build_color_row(color_card, "Text Color", "font", DEFAULT_FONT_COLOR)
 
-        # Font color (left column)
-        font_color_col = ctk.CTkFrame(color_cols, fg_color="transparent")
-        font_color_col.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ctk.CTkLabel(font_color_col, text="Text Color", font=ctk.CTkFont(size=11)).pack(
-            anchor="w"
+        # Background color (optional)
+        self._build_color_row(
+            color_card, "Background Color", "bg", DEFAULT_BG_COLOR,
+            toggle=True, initial_enabled=DEFAULT_BG_ENABLED,
         )
-        font_color_row = ctk.CTkFrame(font_color_col, fg_color="transparent")
-        font_color_row.pack(fill="x", pady=(5, 0))
-        self.font_color = DEFAULT_FONT_COLOR
-        self.font_color_swatch = tk.Frame(
-            font_color_row, bg=self.font_color, width=32, height=32,
-            highlightthickness=1, highlightbackground="gray",
-            cursor="hand2",
-        )
-        self.font_color_swatch.pack(side="left", padx=(0, 8))
-        self.font_color_swatch.pack_propagate(False)
-        self.font_color_swatch.bind("<Button-1>", lambda _e: self._pick_color("font"))
-        self.font_color_entry = ctk.CTkEntry(font_color_row, height=32)
-        self.font_color_entry.insert(0, self.font_color)
-        self.font_color_entry.bind("<Return>", lambda _e: self._apply_color_entry("font"))
-        self.font_color_entry.bind("<FocusOut>", lambda _e: self._apply_color_entry("font"))
-        self.font_color_entry.pack(side="left", fill="x", expand=True)
 
-        # Background color (right column)
-        bg_color_col = ctk.CTkFrame(color_cols, fg_color="transparent")
-        bg_color_col.grid(row=0, column=1, sticky="ew", padx=(8, 0))
-        ctk.CTkLabel(bg_color_col, text="Background Color", font=ctk.CTkFont(size=11)).pack(
-            anchor="w"
+        # Stroke / outline color (optional)
+        self._build_color_row(
+            color_card, "Stroke Color", "stroke", DEFAULT_STROKE_COLOR,
+            toggle=True, initial_enabled=DEFAULT_STROKE_ENABLED,
         )
-        bg_color_row = ctk.CTkFrame(bg_color_col, fg_color="transparent")
-        bg_color_row.pack(fill="x", pady=(5, 0))
-        self.bg_color = DEFAULT_BG_COLOR
-        self.bg_color_swatch = tk.Frame(
-            bg_color_row, bg=self.bg_color, width=32, height=32,
-            highlightthickness=1, highlightbackground="gray",
-            cursor="hand2",
-        )
-        self.bg_color_swatch.pack(side="left", padx=(0, 8))
-        self.bg_color_swatch.pack_propagate(False)
-        self.bg_color_swatch.bind("<Button-1>", lambda _e: self._pick_color("bg"))
-        self.bg_color_entry = ctk.CTkEntry(bg_color_row, height=32)
-        self.bg_color_entry.insert(0, self.bg_color)
-        self.bg_color_entry.bind("<Return>", lambda _e: self._apply_color_entry("bg"))
-        self.bg_color_entry.bind("<FocusOut>", lambda _e: self._apply_color_entry("bg"))
-        self.bg_color_entry.pack(side="left", fill="x", expand=True)
 
         ctk.CTkLabel(
             color_card,
-            text="Tip: click a color swatch to open the color picker, or type a hex code.",
+            text="Tip: click a color swatch to open the color picker, or type a hex code.\n"
+                 "Use the switches to make Background / Stroke optional.",
             font=ctk.CTkFont(size=10),
             text_color="gray",
+            justify="left",
         ).pack(anchor="w", padx=15, pady=(0, 14))
 
         # === Card: Shape & Position ===
@@ -309,6 +280,18 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.tts_speed_label = ctk.CTkLabel(speed_row, text="1.0x", width=50, anchor="e")
         self.tts_speed_label.pack(side="right")
 
+        # Custom Hook Audio toggle
+        custom_audio_row = ctk.CTkFrame(motion_card, fg_color="transparent")
+        custom_audio_row.pack(fill="x", padx=15, pady=(0, 14))
+        ctk.CTkLabel(
+            custom_audio_row, text="\U0001F3B5  Enable Custom Hook Audio",
+            font=ctk.CTkFont(size=11)
+        ).pack(side="left")
+        self.custom_audio_var = ctk.BooleanVar(value=DEFAULT_CUSTOM_AUDIO_ENABLED)
+        ctk.CTkSwitch(
+            custom_audio_row, text="", variable=self.custom_audio_var, width=36, height=18,
+        ).pack(side="right")
+
         ctk.CTkButton(
             controls,
             text="\u21BA Reset to Default",
@@ -342,6 +325,63 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         self.pos_y_var.set(y_frac)
         self._update_preview()
 
+    def _build_color_row(self, parent, label, target, initial_hex,
+                          toggle=False, initial_enabled=True):
+        """Build a swatch + hex-entry color control, optionally with an on/off switch.
+
+        Sets ``self.<target>_color`` / ``self.<target>_color_swatch`` /
+        ``self.<target>_color_entry``, and when ``toggle`` is True also
+        ``self.<target>_enabled_var``.
+        """
+        col = ctk.CTkFrame(parent, fg_color="transparent")
+        col.pack(fill="x", padx=15, pady=(0, 12))
+
+        header = ctk.CTkFrame(col, fg_color="transparent")
+        header.pack(fill="x")
+        ctk.CTkLabel(header, text=label, font=ctk.CTkFont(size=11)).pack(side="left")
+
+        if toggle:
+            enabled_var = ctk.BooleanVar(value=initial_enabled)
+            setattr(self, f"{target}_enabled_var", enabled_var)
+            ctk.CTkSwitch(
+                header, text="", variable=enabled_var, width=36, height=18,
+                command=lambda: self._on_color_toggle(target),
+            ).pack(side="right")
+
+        row = ctk.CTkFrame(col, fg_color="transparent")
+        row.pack(fill="x", pady=(5, 0))
+
+        setattr(self, f"{target}_color", initial_hex)
+
+        swatch = tk.Frame(
+            row, bg=initial_hex, width=32, height=32,
+            highlightthickness=1, highlightbackground="gray",
+            cursor="hand2" if (not toggle or initial_enabled) else "arrow",
+        )
+        swatch.pack(side="left", padx=(0, 8))
+        swatch.pack_propagate(False)
+        swatch.bind("<Button-1>", lambda _e: self._pick_color(target))
+        setattr(self, f"{target}_color_swatch", swatch)
+
+        entry = ctk.CTkEntry(row, height=32)
+        entry.insert(0, initial_hex)
+        entry.bind("<Return>", lambda _e: self._apply_color_entry(target))
+        entry.bind("<FocusOut>", lambda _e: self._apply_color_entry(target))
+        entry.pack(side="left", fill="x", expand=True)
+        if toggle and not initial_enabled:
+            entry.configure(state="disabled")
+        setattr(self, f"{target}_color_entry", entry)
+
+        return col
+
+    def _on_color_toggle(self, target: str):
+        enabled = getattr(self, f"{target}_enabled_var").get()
+        entry = getattr(self, f"{target}_color_entry")
+        swatch = getattr(self, f"{target}_color_swatch")
+        entry.configure(state="normal" if enabled else "disabled")
+        swatch.configure(cursor="hand2" if enabled else "arrow")
+        self._update_preview()
+
     # ------------------------------------------------------------------
     # Voice speed label
     # ------------------------------------------------------------------
@@ -352,37 +392,36 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
     # Color handling
     # ------------------------------------------------------------------
     def _pick_color(self, target: str):
-        current = self.font_color if target == "font" else self.bg_color
+        # Ignore clicks on a disabled (toggled-off) swatch.
+        enabled_var = getattr(self, f"{target}_enabled_var", None)
+        if enabled_var is not None and not enabled_var.get():
+            return
+        current = getattr(self, f"{target}_color")
         rgb, hex_str = colorchooser.askcolor(color=current, title=f"Pick {target} color")
         if hex_str:
             self._set_color(target, hex_str)
 
     def _apply_color_entry(self, target: str):
-        entry = self.font_color_entry if target == "font" else self.bg_color_entry
+        entry = getattr(self, f"{target}_color_entry")
         value = entry.get().strip()
         if not value:
             return
         if not value.startswith("#"):
             value = "#" + value
+        current = getattr(self, f"{target}_color")
         if not _is_valid_hex(value):
             # Revert entry to current value
-            current = self.font_color if target == "font" else self.bg_color
             entry.delete(0, "end")
             entry.insert(0, current)
             return
         self._set_color(target, value.upper())
 
     def _set_color(self, target: str, hex_color: str):
-        if target == "font":
-            self.font_color = hex_color
-            self.font_color_swatch.configure(bg=hex_color)
-            self.font_color_entry.delete(0, "end")
-            self.font_color_entry.insert(0, hex_color)
-        else:
-            self.bg_color = hex_color
-            self.bg_color_swatch.configure(bg=hex_color)
-            self.bg_color_entry.delete(0, "end")
-            self.bg_color_entry.insert(0, hex_color)
+        setattr(self, f"{target}_color", hex_color)
+        getattr(self, f"{target}_color_swatch").configure(bg=hex_color)
+        entry = getattr(self, f"{target}_color_entry")
+        entry.delete(0, "end")
+        entry.insert(0, hex_color)
         self._update_preview()
 
     # ------------------------------------------------------------------
@@ -398,69 +437,71 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         )
 
         # Clear previous items
-        for item in (self.bg_item, self.text_item):
-            if item is not None:
+        if hasattr(self, 'text_items_list'):
+            for item in self.text_items_list:
                 self.canvas.delete(item)
-        self.bg_item = None
-        self.text_item = None
+        self.text_items_list = []
+        self.main_text_item = None
 
-        # Compute box geometry in canvas pixels.
-        # We map output video at 1080x1920 onto canvas 270x480 (scale 0.25).
         scale = self.CANVAS_W / 1080.0
-
         sample_text = "HOOK PREVIEW"
-        # Font size for preview (scaled). Tk needs an int.
         video_font_px = int(self.font_size_var.get() * 1080)
         preview_font_px = max(8, int(video_font_px * scale))
 
-        # Approximate text size on canvas: tk doesn't easily measure without rendering,
-        # so use rough heuristic: width ~= 0.55 * font_px * char_count
-        text_width = int(0.55 * preview_font_px * len(sample_text))
-        text_height = int(preview_font_px * 1.2)
-        padding = max(6, int(12 * scale * 4))  # padding in canvas px (visual approximation)
-
-        box_w = text_width + padding * 2
-        box_h = text_height + padding * 2
-
-        # Center the box on the position point
         cx = int(self.pos_x_var.get() * self.CANVAS_W)
         cy = int(self.pos_y_var.get() * self.CANVAS_H)
-        x1 = cx - box_w // 2
-        y1 = cy - box_h // 2
-        x2 = x1 + box_w
-        y2 = y1 + box_h
 
-        # Corner radius (canvas pixels). Slider value is in output video px.
-        radius_video = int(self.corner_radius_var.get())
-        radius_canvas = max(0, int(radius_video * scale))
-        # Clamp so radius can't exceed half the box
-        radius_canvas = min(radius_canvas, box_w // 2, box_h // 2)
-
-        # Draw rounded rectangle (or sharp if radius == 0)
-        if radius_canvas <= 0:
-            self.bg_item = self.canvas.create_rectangle(
-                x1, y1, x2, y2, fill=self.bg_color, outline=""
-            )
-        else:
-            self.bg_item = self._create_rounded_rect(
-                x1, y1, x2, y2, radius_canvas, fill=self.bg_color
-            )
-
-        # Draw text on top
-        # Tk font tuple: (family, size, style). Pull a usable family from display name.
         family = _family_only(self.font_var.get())
         try:
             tk_font = (family, preview_font_px, "bold")
         except Exception:
             tk_font = ("Arial", preview_font_px, "bold")
 
-        self.text_item = self.canvas.create_text(
+        # --- Background box (optional) ---
+        if self.bg_enabled_var.get():
+            text_width = int(0.55 * preview_font_px * len(sample_text))
+            text_height = int(preview_font_px * 1.2)
+            padding = max(6, int(12 * scale * 4))
+            box_w = text_width + padding * 2
+            box_h = text_height + padding * 2
+            x1, y1 = cx - box_w // 2, cy - box_h // 2
+            x2, y2 = x1 + box_w, y1 + box_h
+
+            radius_video = int(self.corner_radius_var.get())
+            radius_canvas = max(0, min(int(radius_video * scale), box_w // 2, box_h // 2))
+            if radius_canvas <= 0:
+                bg_item = self.canvas.create_rectangle(x1, y1, x2, y2, fill=self.bg_color, outline="")
+            else:
+                bg_item = self._create_rounded_rect(x1, y1, x2, y2, radius_canvas, fill=self.bg_color)
+            self.text_items_list.append(bg_item)
+
+        # --- Stroke / outline (optional): 8-direction offset trick for Tk canvas ---
+        if self.stroke_enabled_var.get():
+            offset = max(1, int(preview_font_px * 0.06))
+            offsets = [
+                (-offset, -offset), (0, -offset), (offset, -offset),
+                (-offset, 0),                     (offset, 0),
+                (-offset, offset),  (0, offset),  (offset, offset)
+            ]
+            for ox, oy in offsets:
+                shadow_item = self.canvas.create_text(
+                    cx + ox, cy + oy,
+                    text=sample_text,
+                    fill=self.stroke_color,
+                    font=tk_font,
+                    anchor="center",
+                )
+                self.text_items_list.append(shadow_item)
+
+        # Main text on top
+        self.main_text_item = self.canvas.create_text(
             cx, cy,
             text=sample_text,
             fill=self.font_color,
             font=tk_font,
             anchor="center",
         )
+        self.text_items_list.append(self.main_text_item)
 
     def _create_rounded_rect(self, x1, y1, x2, y2, r, **kwargs):
         """Create a rounded rectangle on canvas using a smooth polygon."""
@@ -484,12 +525,16 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
     # Drag handling
     # ------------------------------------------------------------------
     def _on_canvas_click(self, event):
-        if self.bg_item is None:
+        # Deteksi klik berdasarkan teks utama, bukan background
+        if not hasattr(self, 'main_text_item') or self.main_text_item is None:
             return
-        bbox = self.canvas.bbox(self.bg_item)
+        bbox = self.canvas.bbox(self.main_text_item)
         if not bbox:
             return
-        if bbox[0] <= event.x <= bbox[2] and bbox[1] <= event.y <= bbox[3]:
+        
+        # Berikan sedikit toleransi padding agar lebih mudah diklik
+        pad = 10 
+        if (bbox[0] - pad) <= event.x <= (bbox[2] + pad) and (bbox[1] - pad) <= event.y <= (bbox[3] + pad):
             self.dragging = True
             cx = (bbox[0] + bbox[2]) / 2
             cy = (bbox[1] + bbox[3]) / 2
@@ -521,13 +566,19 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
             self.font_var.set(default[0])
         self.font_size_var.set(DEFAULT_FONT_SIZE)
         self._set_color("font", DEFAULT_FONT_COLOR)
+        self.bg_enabled_var.set(DEFAULT_BG_ENABLED)
+        self._on_color_toggle("bg")
         self._set_color("bg", DEFAULT_BG_COLOR)
         self.corner_radius_var.set(DEFAULT_CORNER_RADIUS)
+        self.stroke_enabled_var.set(DEFAULT_STROKE_ENABLED)
+        self._on_color_toggle("stroke")
+        self._set_color("stroke", DEFAULT_STROKE_COLOR)
         self.pos_x_var.set(DEFAULT_POS_X)
         self.pos_y_var.set(DEFAULT_POS_Y)
         self.animation_var.set(self.animation_values[0])
         self.tts_speed_var.set(DEFAULT_TTS_SPEED)
         self._update_speed_label()
+        self.custom_audio_var.set(DEFAULT_CUSTOM_AUDIO_ENABLED)
         self._update_preview()
 
     def load_config(self):
@@ -561,8 +612,16 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
 
         self.font_size_var.set(hook.get("font_size", DEFAULT_FONT_SIZE))
         self._set_color("font", hook.get("font_color", DEFAULT_FONT_COLOR))
+
+        self.bg_enabled_var.set(bool(hook.get("bg_enabled", DEFAULT_BG_ENABLED)))
         self._set_color("bg", hook.get("bg_color", DEFAULT_BG_COLOR))
+        self._on_color_toggle("bg")
         self.corner_radius_var.set(int(hook.get("corner_radius", DEFAULT_CORNER_RADIUS)))
+
+        self.stroke_enabled_var.set(bool(hook.get("stroke_enabled", DEFAULT_STROKE_ENABLED)))
+        self._set_color("stroke", hook.get("stroke_color", DEFAULT_STROKE_COLOR))
+        self._on_color_toggle("stroke")
+
         self.pos_x_var.set(hook.get("position_x", DEFAULT_POS_X))
         self.pos_y_var.set(hook.get("position_y", DEFAULT_POS_Y))
 
@@ -576,6 +635,8 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
         # Voice speed
         self.tts_speed_var.set(float(hook.get("tts_speed", DEFAULT_TTS_SPEED)))
         self._update_speed_label()
+
+        self.custom_audio_var.set(bool(hook.get("custom_audio_enabled", DEFAULT_CUSTOM_AUDIO_ENABLED)))
 
         self.after(120, self._update_preview)
 
@@ -600,12 +661,16 @@ class HookStyleSettingsSubPage(BaseSettingsSubPage):
             "font_path": font_path,
             "font_size": float(self.font_size_var.get()),
             "font_color": self.font_color,
+            "bg_enabled": bool(self.bg_enabled_var.get()),
             "bg_color": self.bg_color,
             "corner_radius": int(self.corner_radius_var.get()),
+            "stroke_enabled": bool(self.stroke_enabled_var.get()),
+            "stroke_color": self.stroke_color,
             "position_x": float(self.pos_x_var.get()),
             "position_y": float(self.pos_y_var.get()),
             "animation": animation_key,
             "tts_speed": round(float(self.tts_speed_var.get()), 2),
+            "custom_audio_enabled": bool(self.custom_audio_var.get()),
         }
 
         if self.on_save_callback:

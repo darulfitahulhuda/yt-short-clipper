@@ -61,6 +61,43 @@ def _load_facebook_config() -> dict:
     return {}
 
 
+def _load_env_facebook() -> dict:
+    """Read Page token directly from the environment (OAuth-free flow).
+
+    Lets a user connect by setting env vars instead of running the browser
+    OAuth dance. Uploading only needs a Page access token, so the minimum
+    requirement is:
+        FACEBOOK_PAGES_TOKEN  -> Page access token (used to publish)
+
+    Optional:
+        FACEBOOK_PAGE_ID      -> Page ID (auto-detected from token via /me
+                                 if omitted or wrong)
+        FACEBOOK_USER_TOKEN   -> user token (not needed for uploads)
+
+    Returns a dict {page_access_token, page_id?, user_access_token?}. The
+    page_id is resolved lazily (only when needed) via the Graph API.
+    """
+    try:
+        from utils.env_loader import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
+    page_tok = os.environ.get("FACEBOOK_PAGES_TOKEN", "").strip()
+    if not page_tok:
+        return {}
+    # Accept both FACEBOOK_PAGE_ID and the legacy FACEBOOK_ID
+    page_id = (os.environ.get("FACEBOOK_PAGE_ID", "").strip()
+               or os.environ.get("FACEBOOK_ID", "").strip())
+    user_tok = os.environ.get("FACEBOOK_USER_TOKEN", "").strip()
+    data = {
+        "page_access_token": page_tok,
+        "user_access_token": user_tok or page_tok,
+    }
+    if page_id:
+        data["page_id"] = page_id
+    return data
+
+
 class FacebookUploader:
     """Handle Facebook OAuth, Page resolution, and Reel uploads."""
 
@@ -69,16 +106,49 @@ class FacebookUploader:
         self.fb_config = _load_facebook_config()
         self.app_id = self.fb_config.get("app_id", "")
         self.app_secret = self.fb_config.get("app_secret", "")
+        self.env = _load_env_facebook()  # OAuth-free connection (FACEBOOK_* env)
+        self._env_page_name = None
+        # Page token stored in config.json (set via UI). Used as fallback when
+        # no env token is present.
+        self._config_page_token = (self.fb_config.get("page_access_token", "") or "").strip()
+        self._config_page_id = (self.fb_config.get("page_id", "") or "").strip()
         self.token = None  # populated by is_authenticated()
+
+    def _active_page_creds(self) -> dict:
+        """Resolve the active Page token/id from env first, then config.json.
+
+        Returns {token, id, source} or {} when nothing is set.
+        """
+        if self.env.get("page_access_token"):
+            return {
+                "token": self.env["page_access_token"],
+                "id": self.env.get("page_id", ""),
+                "source": "env",
+            }
+        if self._config_page_token:
+            return {
+                "token": self._config_page_token,
+                "id": self._config_page_id,
+                "source": "config",
+            }
+        return {}
 
     # ---------------------------------------------------------------- config
     def is_configured(self) -> bool:
-        """Check whether app credentials are present."""
+        """Check whether app credentials or page tokens are present."""
+        if self._active_page_creds():
+            return True
         return bool(self.app_id and self.app_secret)
 
     # -------------------------------------------------------------- tokens
     def is_authenticated(self) -> bool:
-        """Check whether we have a usable (non-expired) token file."""
+        """Check whether we have a usable (non-expired) token."""
+        # Page token (env or config.json) takes priority over the OAuth file.
+        if self._active_page_creds():
+            if not isinstance(self.token, dict):
+                self.token = {}
+            return True
+
         if not TOKEN_FILE.exists():
             return False
         try:
@@ -109,8 +179,55 @@ class FacebookUploader:
             json.dump(data, f, indent=2)
         self.token = data
 
+    def _resolve_env_page(self) -> bool:
+        """Resolve and cache the Page ID + name for the env token via /me.
+
+        A Page access token always resolves to the Page it belongs to, so
+        we can auto-detect the correct page_id even if FACEBOOK_PAGE_ID is
+        wrong or omitted. Safe to call in a background thread.
+
+        Returns True on success.
+        """
+        token = self.env.get("page_access_token", "")
+        if not token:
+            return False
+        try:
+            resp = requests.get(f"{GRAPH_BASE}/me",
+                                params={"fields": "id,name", "access_token": token},
+                                timeout=15)
+            if resp.status_code == 200:
+                body = resp.json()
+                self.env["page_id"] = body.get("id", self.env.get("page_id", ""))
+                self._env_page_name = body.get("name") or "Facebook Page"
+                return True
+        except Exception:
+            pass
+        return False
+
     def get_cached_page(self):
-        """Return the currently selected page dict {id, name, access_token} or None."""
+        """Return the currently selected page dict {id, name, access_token} or None.
+
+        This is NON-BLOCKING: it uses whatever page_id/name is already cached.
+        Call verify_token()/verify_env_token() (in a background thread) to
+        populate the real id/name via the Graph API.
+        """
+        creds = self._active_page_creds()
+        if creds:
+            page_id = creds.get("id", "")
+            name = self._env_page_name or "Facebook Page"
+            page = {
+                "id": page_id,
+                "name": name,
+                "access_token": creds["token"],
+            }
+            self.token = {
+                "page_id": page_id,
+                "page_name": name,
+                "page_access_token": page["access_token"],
+                "pages": [page],
+            }
+            return page
+
         if self.is_authenticated() and self.token:
             if self.token.get("page_access_token"):
                 return {
@@ -119,6 +236,146 @@ class FacebookUploader:
                     "access_token": self.token["page_access_token"],
                 }
         return None
+
+    def verify_token(self, page_token: str, page_id: str = "") -> dict:
+        """Verify a Page access token, optionally cross-checked against a page_id.
+
+        Runs three checks so the UI can show exactly what works:
+          1. /me                 -> what the token resolves to (page or user)
+          2. /{page_id}          -> can this token access the requested page?
+          3. /me/permissions     -> does it have publish_video (needed to upload)?
+
+        Does NOT persist anything — call save_page_token() afterwards.
+
+        Returns {success, page_id, page_name, token_identity, permissions,
+        can_upload, warnings?, error?}.
+        """
+        page_token = (page_token or "").strip()
+        page_id = (page_id or "").strip()
+        if not page_token:
+            return {"success": False, "error": "No page token provided"}
+
+        warnings = []
+
+        # 1) Token identity
+        try:
+            resp = requests.get(
+                f"{GRAPH_BASE}/me",
+                params={"fields": "id,name", "access_token": page_token},
+                timeout=15)
+            if resp.status_code != 200:
+                msg = resp.json().get("error", {}).get("message", resp.text[:160])
+                return {"success": False, "error": msg}
+            me = resp.json()
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+        token_identity = {"id": me.get("id", ""), "name": me.get("name", "")}
+
+        # Determine the effective page: the token's own id (page token), or the
+        # explicitly requested page_id.
+        resolved_page_id = page_id or token_identity["id"]
+
+        # 2) If a page_id was given, verify the token can actually access it.
+        page_name = token_identity["name"]
+        if page_id:
+            try:
+                pr = requests.get(
+                    f"{GRAPH_BASE}/{page_id}",
+                    params={"fields": "id,name", "access_token": page_token},
+                    timeout=15)
+                if pr.status_code == 200:
+                    pbody = pr.json()
+                    resolved_page_id = pbody.get("id", page_id)
+                    page_name = pbody.get("name", page_name)
+                else:
+                    # Token can't read that page id directly.
+                    pmsg = pr.json().get("error", {}).get("message", pr.text[:120])
+                    warnings.append(f"Cannot read page {page_id}: {pmsg}")
+                    page_name = f"Page {page_id}"
+            except Exception as e:
+                warnings.append(f"Page lookup failed: {e}")
+
+        # 3) Permissions — publish_video is required to upload Reels.
+        permissions = []
+        can_upload = False
+        try:
+            pr = requests.get(
+                f"{GRAPH_BASE}/me/permissions",
+                params={"access_token": page_token},
+                timeout=15)
+            if pr.status_code == 200:
+                permissions = [p.get("permission")
+                               for p in pr.json().get("data", [])
+                               if p.get("status") == "granted"]
+                can_upload = "publish_video" in permissions
+        except Exception:
+            pass
+        if not can_upload:
+            warnings.append("Missing 'publish_video' permission — upload will fail.")
+
+        # Cache resolved values for get_cached_page()
+        self._env_page_name = page_name
+        self.env["page_access_token"] = page_token
+        self.env["page_id"] = resolved_page_id
+
+        result = {
+            "success": True,
+            "page_id": resolved_page_id,
+            "page_name": page_name,
+            "token_identity": token_identity,
+            "permissions": permissions,
+            "can_upload": can_upload,
+        }
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def save_page_token(self, page_id: str, page_name: str, page_token: str) -> bool:
+        """Persist a Page token to config.json (facebook block).
+
+        This is what the UI calls after a successful Test Connection so that
+        uploads can use the token without re-entering it. Returns True on
+        success.
+        """
+        try:
+            data = {}
+            if CONFIG_FILE.exists():
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            fb = data.get("facebook", {}) or {}
+            fb["page_id"] = page_id
+            fb["page_name"] = page_name
+            fb["page_access_token"] = page_token
+            # Clear OAuth app creds if empty? No — keep them for OAuth users.
+            data["facebook"] = fb
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            # Update in-memory state so subsequent uploads use the new token.
+            self.fb_config = _load_facebook_config()
+            self._config_page_token = page_token
+            self._config_page_id = page_id
+            return True
+        except Exception:
+            return False
+
+    def verify_env_token(self) -> dict:
+        """Verify the env-provided Page token and resolve page details.
+
+        Returns {success, page_id?, page_name?, error?}. Safe to call in a
+        background thread (used by the UI status check).
+        """
+        if not self.env.get("page_access_token"):
+            return {"success": False, "error": "No FACEBOOK_PAGES_TOKEN set"}
+        ok = self._resolve_env_page()
+        if not ok:
+            return {"success": False,
+                    "error": "Token is invalid, expired, or not a Page access token"}
+        return {
+            "success": True,
+            "page_id": self.env.get("page_id", ""),
+            "page_name": self._env_page_name or "Facebook Page",
+        }
 
     # ----------------------------------------------------------------- oauth
     def authenticate(self, callback=None):
@@ -176,6 +433,16 @@ class FacebookUploader:
             raise Exception("Not authenticated.")
         pages = self.token.get("pages", [])
         chosen = next((p for p in pages if p["id"] == page_id), None)
+        if not chosen:
+            # OAuth-free path: pages list may be empty; if the requested id
+            # matches the active credentials, accept it directly.
+            creds = self._active_page_creds()
+            if creds and creds.get("token") and page_id in ("", creds.get("id", "")):
+                chosen = {
+                    "id": creds.get("id", page_id) or page_id,
+                    "name": self._env_page_name or "Facebook Page",
+                    "access_token": creds["token"],
+                }
         if not chosen:
             raise Exception("Selected Page not found. Reconnect Facebook.")
         self.token.update(self._page_fields(chosen))
@@ -318,12 +585,10 @@ class FacebookUploader:
     ) -> dict:
         """Upload a local vertical video to the active Page as a Reel.
 
-        Uses the resumable start/transfer/finish upload flow so large files
-        are chunked reliably.
-
-        Returns:
-            dict with success, video_id, url on success; success=False + error
-            otherwise.
+        Uses the Reels API 3-phase flow:
+        1. Initialize (Start)
+        2. Transfer (rupload)
+        3. Publish (Finish)
         """
         page = self.get_cached_page()
         if not page:
@@ -340,67 +605,74 @@ class FacebookUploader:
         try:
             self.status_callback(f"Starting Facebook upload: {title[:50]}")
 
-            # 1) START
+            # ==========================================
+            # 1) FASE START (Inisialisasi Reels)
+            # ==========================================
             start_params = {
                 "upload_phase": "start",
-                "file_size": str(file_size),
                 "access_token": page_token,
             }
+            # Reels menggunakan GRAPH_BASE, bukan VIDEO_BASE
             start_resp = requests.post(
-                f"{VIDEO_BASE}/{page_id}/videos",
+                f"{GRAPH_BASE}/{page_id}/video_reels",
                 data=start_params, timeout=60)
             start_data = start_resp.json()
-            if start_resp.status_code != 200 or "upload_session_id" not in start_data:
+            
+            if start_resp.status_code != 200 or "upload_url" not in start_data:
                 return self._api_error("Upload start failed", start_data)
-            session_id = start_data["upload_session_id"]
-            video_id = start_data.get("video_id", "")
+            
+            video_id = start_data["video_id"]
+            upload_url = start_data["upload_url"]
 
-            # 2) TRANSFER (chunked)
-            sent = 0
+            # ==========================================
+            # 2) FASE TRANSFER (Upload File ke rupload)
+            # ==========================================
+            self.status_callback("Uploading video file...")
+            
+            # Header wajib untuk rupload.facebook.com
+            headers = {
+                "Authorization": f"OAuth {page_token}",
+                "offset": "0",
+                "file_size": str(file_size),
+            }
+            
+            # Upload langsung sebagai raw binary payload, tanpa form-data
             with open(video_path, "rb") as f:
-                while sent < file_size:
-                    chunk = f.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    transfer_params = {
-                        "upload_phase": "transfer",
-                        "upload_session_id": session_id,
-                        "start_offset": str(sent),
-                        "access_token": page_token,
-                    }
-                    files = {"video_file_chunk": ("video.mp4", chunk, "video/mp4")}
-                    t_resp = requests.post(
-                        f"{VIDEO_BASE}/{page_id}/videos",
-                        data=transfer_params, files=files, timeout=600)
-                    t_data = t_resp.json()
-                    if t_resp.status_code != 200 or "start_offset" not in t_data:
-                        return self._api_error("Upload transfer failed", t_data)
-                    new_offset = int(t_data["start_offset"])
-                    if new_offset <= sent:
-                        # No progress made — avoid infinite loop
-                        return {"success": False,
-                                "error": "Facebook upload stalled (no progress)."}
-                    sent = new_offset
-                    if progress_callback:
-                        progress_callback(int(sent / file_size * 100))
+                t_resp = requests.post(
+                    upload_url, headers=headers, data=f, timeout=600)
+            
+            # rupload biasanya mengembalikan HTTP 200 jika berhasil
+            if t_resp.status_code != 200:
+                err_data = t_resp.json() if t_resp.text else {"error": f"HTTP {t_resp.status_code}"}
+                return self._api_error("Upload transfer failed", err_data)
+            
+            if progress_callback:
+                progress_callback(100)
 
-            # 3) FINISH (publish + metadata)
+            # ==========================================
+            # 3) FASE FINISH (Publikasi)
+            # ==========================================
+            self.status_callback("Publishing Reel...")
+            
+            # API Reels menggunakan parameter 'video_state'
             finish_params = {
                 "upload_phase": "finish",
-                "upload_session_id": session_id,
-                "title": title,
-                "description": description,
+                "video_id": video_id,
+                "video_state": "DRAFT",  # or "PUBLISHED" if you want to publish immediately
+                "description": description, # Caption video
                 "access_token": page_token,
             }
+            
             finish_resp = requests.post(
-                f"{VIDEO_BASE}/{page_id}/videos",
+                f"{GRAPH_BASE}/{page_id}/video_reels",
                 data=finish_params, timeout=120)
             finish_data = finish_resp.json()
-            if finish_resp.status_code != 200:
+            
+            if finish_resp.status_code != 200 or not finish_data.get("success"):
                 return self._api_error("Upload finish failed", finish_data)
 
-            video_id = finish_data.get("video_id", video_id)
-            url = f"https://www.facebook.com/{page_id}/videos/{video_id}" if video_id else ""
+            # Link resmi Reels
+            url = f"https://www.facebook.com/reel/{video_id}"
             self.status_callback(f"Facebook upload complete: {url}")
             return {"success": True, "video_id": video_id, "url": url}
 
@@ -421,7 +693,28 @@ class FacebookUploader:
 
     # ------------------------------------------------------------- account
     def disconnect(self):
-        """Remove saved token file."""
+        """Remove saved token file and clear stored Page token from config.json."""
         if TOKEN_FILE.exists():
             TOKEN_FILE.unlink()
+        # Also wipe the page token stored in config.json (set via UI)
+        try:
+            if CONFIG_FILE.exists():
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                fb = data.get("facebook", {}) or {}
+                cleared = False
+                for k in ("page_access_token", "page_id", "page_name"):
+                    if k in fb:
+                        del fb[k]
+                        cleared = True
+                if cleared:
+                    data["facebook"] = fb
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=2)
+        except Exception:
+            pass
+        self._config_page_token = ""
+        self._config_page_id = ""
+        self.env = {}
+        self._env_page_name = None
         self.token = None

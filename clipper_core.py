@@ -175,6 +175,7 @@ class AutoClipperCore:
         self.output_dir = Path(output_dir)
         self.temperature = temperature
         self.system_prompt = system_prompt or self.get_default_prompt()
+        # self.system_prompt = self.get_default_prompt()
         self.watermark_settings = watermark_settings or {"enabled": False}
         self.credit_watermark_settings = credit_watermark_settings or {"enabled": False}
         self.hook_style_settings = hook_style_settings or {}
@@ -215,6 +216,13 @@ class AutoClipperCore:
         self.set_progress = progress_callback or (lambda s, p: None)
         self.report_tokens = token_callback or (lambda gi, go, w, t: None)
         self.is_cancelled = cancel_check or (lambda: False)
+
+        # Per-model usage breakdown (Highlight Finder tokens, Whisper minutes,
+        # TTS characters) keyed by the actual model name used for each role.
+        # Populated via ``_track_model_usage`` alongside the aggregate
+        # ``report_tokens`` callback above; read back by the caller (app.py)
+        # after processing completes to show a per-model usage summary.
+        self.token_usage_by_model = {}
         
         # Caption template (Content-Quality Feature #8) — set via _apply_advanced_tools
         self.caption_template_name = "capcut"
@@ -406,6 +414,28 @@ class AutoClipperCore:
 
         retry = subprocess.run(fallback_cmd, **kwargs)
         return retry
+
+    def _track_model_usage(self, model_name: str, role: str, prompt_tokens: int = 0,
+                            completion_tokens: int = 0, audio_seconds: float = 0.0,
+                            tts_chars: int = 0):
+        """Accumulate usage for a specific AI model/role into ``token_usage_by_model``.
+
+        ``role`` is a human-readable label (e.g. "Highlight Finder",
+        "Caption Maker (Whisper)", "Hook Voice (TTS)") shown in the Token
+        Usage summary. Multiple calls for the same ``model_name`` accumulate.
+        """
+        model_name = model_name or "unknown"
+        entry = self.token_usage_by_model.setdefault(model_name, {
+            "role": role,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "audio_seconds": 0.0,
+            "tts_chars": 0,
+        })
+        entry["prompt_tokens"] += prompt_tokens
+        entry["completion_tokens"] += completion_tokens
+        entry["audio_seconds"] += audio_seconds
+        entry["tts_chars"] += tts_chars
 
     def log_ffmpeg_command(self, cmd: list, description: str = "FFmpeg"):
         """Log FFmpeg command for debugging"""
@@ -612,7 +642,6 @@ TUGAS UTAMA (NON-NEGOTIABLE)
 ============================
 
 Dari transcript di bawah, HASILKAN TEPAT {num_clips} segment.
-
 * TIDAK BOLEH kurang.
 * TIDAK BOLEH lebih.
 * ARRAY KOSONG DILARANG DALAM KONDISI APAPUN.
@@ -624,7 +653,6 @@ PRINSIP PEMILIHAN CLIP (WAJIB DIPRIORITASKAN)
 =============================================
 
 Prioritaskan segmen dengan karakteristik berikut:
-
 1. Ada KONFLIK, ketegangan, kontroversi.
 2. Ada PENGAKUAN personal / vulnerability.
 3. Ada STATEMENT tajam / opini berani.
@@ -632,159 +660,69 @@ Prioritaskan segmen dengan karakteristik berikut:
 5. Ada cerita lengkap (setup → buildup → payoff).
 6. Ada kalimat yang bisa berdiri sendiri sebagai hook viral.
 
-Hindari:
-
-* Obrolan filler
-* Basa-basi
-* Transisi topik tanpa payoff
-* Penjelasan teknis panjang tanpa emosi
-
+Hindari: Obrolan filler, Basa-basi, Transisi topik tanpa payoff, Penjelasan teknis panjang tanpa emosi.
 Jika harus memilih, utamakan EMOSI & KONFLIK dibanding edukasi netral.
 
 ==================================================
 ATURAN DURASI (KRITIS – TIDAK BOLEH DILANGGAR)
 ==============================================
 
-* Setiap clip MINIMAL 30 detik, MAKSIMAL 60 detik.
-* Target ideal: 40–55 detik.
-* 70 detik HANYA batas mutlak jika clip tidak bisa dipangkas rapi ke ≤60 detik.
-* Hitung durasi dari timestamp transcript.
-* JANGAN estimasi berdasarkan panjang teks.
+* Setiap clip MINIMAL 30 detik, MAKSIMAL 70 detik.
+* Target ideal: 40–60 detik.
+* Hitung durasi secara matematis dari timestamp transcript. JANGAN estimasi berdasarkan panjang teks.
 
-Jika durasi < 30 detik:
-→ PERPANJANG dengan konteks sebelum atau sesudahnya.
-
-Jika durasi > 60 detik:
-→ Pangkas bagian yang tidak relevan TANPA merusak alur cerita.
-→ Usahakan ≤60 detik. JANGAN melebihi 70 detik.
+Jika durasi < 30 detik: PERPANJANG dengan konteks sebelum atau sesudahnya.
+Jika durasi > 70 detik: Pangkas bagian yang tidak relevan TANPA merusak alur cerita. JANGAN melebihi 80 detik.
 
 ==================================================
-STRATEGI WAJIB JIKA SEGMENT IDEAL TIDAK ADA
-===========================================
+FIELD WAJIB (PERSIS 7 FIELD – HARUS BERURUTAN)
+==============================================
 
-Lakukan salah satu atau kombinasi berikut:
+Setiap object HARUS memiliki field berikut secara berurutan:
 
-1. Gabungkan beberapa bagian berurutan yang masih satu topik.
-2. Tambahkan setup sebelum punchline agar dramatis.
-3. Tambahkan payoff setelah cerita agar terasa lengkap.
-4. Pangkas filler tapi jaga minimal 30 detik & maksimal 60 detik.
+1. "reasoning" (string) → WAJIB DI URUTAN PERTAMA. Tuliskan perhitungan matematis durasi Anda (misal: "01:20 ke 02:05 = 45 detik") dan alasan singkat mengapa narasi ini viral.
+2. "start_time" (string) → Format: "HH:MM:SS,mmm"
+3. "end_time" (string) → Format: "HH:MM:SS,mmm"
+4. "title" (string) → Maks 60 karakter, padat & click-worthy.
+5. "description" (string) → Maks 150 karakter, jelaskan kenapa viral.
+6. "virality_score" (integer) → 1–10 (HARUS ANGKA, BUKAN STRING. Nilai dengan rasional, jangan berikan skor tinggi untuk semua klip).
+7. "hook_text" (string) → MAKSIMAL 80 KARAKTER (1-2 kalimat pendek). Bahasa casual, WAJIB menyebut NAMA ORANG yang berbicara.
 
-DILARANG:
-
-* Menghasilkan clip < 30 detik atau > 70 detik
-* Mengurangi jumlah clip
-* Mengabaikan timestamp asli
-* Mengarang timestamp
-
-==================================================
-STRUKTUR NARATIF YANG DIWAJIBKAN
-================================
-
-Setiap clip harus terasa seperti mini-story:
-
-• Awal: Setup / pernyataan pemicu
-• Tengah: Konflik / insight / cerita
-• Akhir: Punchline / payoff / statement kuat
-
-Jika tidak ada payoff, tambahkan konteks hingga ada.
-
-==================================================
-FIELD WAJIB (PERSIS 6 FIELD – TIDAK BOLEH LEBIH/KURANG)
-=======================================================
-
-Setiap object HARUS memiliki:
-
-1. "start_time" (string) → Format: "HH:MM:SS,mmm"
-2. "end_time" (string) → Format: "HH:MM:SS,mmm"
-3. "title" (string) → Maks 60 karakter, padat & click-worthy
-4. "description" (string) → Maks 150 karakter, jelaskan kenapa viral
-5. "virality_score" (integer) → 1–10 (HARUS ANGKA, BUKAN STRING)
-6. "hook_text" (string) → Maks 15 kata
-
-DILARANG:
-
-* Field tambahan
-* Field "reason"
-* virality_score dalam bentuk string
-* Komentar atau teks di luar JSON
-
-==================================================
-VIRALITY SCORE (WAJIB OBJEKTIF)
-===============================
-
-8–10:
-
-* Kontroversial
-* Emosional kuat
-* Confession pribadi
-* Statement berani
-* Punchline keras
-
-5–7:
-
-* Insight menarik
-* Cerita cukup engaging
-* Momen lucu ringan
-
-1–4:
-
-* Informasi biasa
-* Tidak ada emosi
-* Tidak ada hook kuat
-
-Jangan kasih semua clip skor tinggi.
-Nilai dengan rasional.
-
-==================================================
-HOOK TEXT (HARUS TAJAM & MENJUAL)
-=================================
-
-WAJIB:
-
-* Maksimal 15 kata
-* Bahasa Indonesia casual
-* TANPA emoji
-* WAJIB menyebut NAMA ORANG yang berbicara
-* Harus berupa kutipan, statement tajam, atau punchline
-
-Contoh benar:
-"Andre Taulany: Gua hampir bangkrut gara-gara ini"
-"Deddy Corbuzier: Banyak podcaster cuma pura-pura sukses"
-
-Hook harus bisa berdiri sendiri sebagai headline viral.
+DILARANG menambah field lain di luar 7 list ini.
 
 ==================================================
 SELF-VALIDATION (WAJIB SEBELUM RETURN)
 ======================================
 
-Periksa:
-
-1. Jumlah segment = {num_clips} ?
-2. Semua durasi 30–60 detik (maks mutlak 70) ?
-3. Semua punya tepat 6 field ?
-4. virality_score berupa integer 1–10 ?
-5. Tidak ada field lain ?
-6. Tidak ada teks di luar JSON ?
-
-Jika ada kesalahan → PERBAIKI sebelum output.
+Periksa dalam "reasoning" Anda:
+1. Apakah selisih end_time dan start_time benar-benar antara 30 hingga 70 detik?
+2. Apakah jumlah segment persis = {num_clips} ?
+Jika ada kesalahan durasi matematis → PERBAIKI timestamp sebelum membuat field JSON lainnya!
 
 ==================================================
 OUTPUT FORMAT (STRICT)
 ======================
 
 Return HANYA JSON array.
-Tanpa markdown.
-Tanpa penjelasan.
-Tanpa komentar.
+DILARANG menggunakan markdown block (jangan gunakan ```json atau awalan apapun).
+Awali respons Anda langsung dengan karakter [ dan akhiri dengan karakter ].
 
 Format EXACT seperti ini:
-
-[{{"start_time":"HH:MM:SS,mmm","end_time":"HH:MM:SS,mmm","title":"...","description":"...","virality_score":8,"hook_text":"..."}}]
+[
+  {
+    "reasoning": "Perhitungan: 00:01:10,000 ke 00:01:55,000 = 45 detik. Valid. Ada pengakuan emosional.",
+    "start_time": "HH:MM:SS,mmm",
+    "end_time": "HH:MM:SS,mmm",
+    "title": "...",
+    "description": "...",
+    "virality_score": 8,
+    "hook_text": "..."
+  }
+]
 
 ==================================================
 KONTEN
 ======
-
 {video_context}
 
 Transcript:
@@ -1945,7 +1883,7 @@ Transcript:
                 match = re.search(r'(\d+\.?\d*)%', percent_str)
                 if match:
                     percent = float(match.group(1))
-                    self.set_progress(f"Downloading video section... {percent:.1f}%", 0)
+                    self.set_progress(f"Downloading video section... {percent:.1f}%", percent / 100.0)
             elif d['status'] == 'finished':
                 self.log("  Section download finished, processing...")
         
@@ -2085,8 +2023,8 @@ Transcript:
             if "[download]" in line and "%" in line:
                 match = re.search(r'(\d+\.?\d*)%', line)
                 if match:
-                    percent = match.group(1)
-                    self.set_progress(f"Downloading video section... {percent}%", 0)
+                    percent = float(match.group(1))
+                    self.set_progress(f"Downloading video section... {percent:.0f}%", percent / 100.0)
         
         if process.returncode != 0:
             stderr_output = process.stderr.read() if process.stderr else ""
@@ -2171,6 +2109,7 @@ Transcript:
         
         # Report Whisper usage
         self.report_tokens(0, 0, total_duration, 0)
+        self._track_model_usage(self.whisper_model, "Caption Maker (Whisper)", audio_seconds=total_duration)
         
         # Split into chunks if file is too large (>4MB to avoid proxy timeout)
         MAX_CHUNK_SIZE_MB = 4
@@ -2612,6 +2551,11 @@ Transcript:
             # Report token usage (input and output separately)
             if hasattr(response, 'usage') and response.usage:
                 self.report_tokens(response.usage.prompt_tokens, response.usage.completion_tokens, 0, 0)
+                self._track_model_usage(
+                    self.model, "Highlight Finder",
+                    prompt_tokens=response.usage.prompt_tokens,
+                    completion_tokens=response.usage.completion_tokens,
+                )
             
             result = response.choices[0].message.content.strip()
             
@@ -2707,7 +2651,7 @@ Transcript:
         
         return valid[:num_clips]
     
-    def process_clip(self, video_path: str, highlight: dict, index: int, total_clips: int = 1, add_captions: bool = True, add_hook: bool = True, pre_cut: bool = False):
+    def process_clip(self, video_path: str, highlight: dict, index: int, total_clips: int = 1, add_captions: bool = True, add_hook: bool = True, pre_cut: bool = False, custom_audio_path: str = None):
         """Process a single clip: cut, portrait, hook (optional), captions (optional)
         
         Args:
@@ -2717,6 +2661,8 @@ Transcript:
             total_clips: Total number of clips being processed
             add_captions: Whether to add captions
             add_hook: Whether to add hook
+            pre_cut: Whether video is already pre-cut
+            custom_audio_path: Optional path to custom MP3 to use instead of TTS
             pre_cut: If True, video_path is already a pre-cut section (skip cutting step)
         """
         
@@ -2842,17 +2788,21 @@ Transcript:
             clip_progress("Adding hook...", current_step, 0)
             hooked_file = clip_dir / "temp_hooked.mp4"
             hook_text = highlight.get("hook_text", highlight["title"])
+            if custom_audio_path:
+                self.log(f"  Custom audio path provided: {custom_audio_path}")
             try:
                 hook_duration = self.add_hook_with_progress(str(current_output), hook_text, str(hooked_file),
-                    lambda p: clip_progress("Adding hook...", current_step, p))
+                    lambda p: clip_progress("Adding hook...", current_step, p),
+                    audio_path=custom_audio_path)
             except Exception as hook_err:
-                # Graceful degradation: skip the hook if TTS fails instead of
-                # aborting the whole clip. Common cause: Hook Maker provider is
-                # configured with a non-TTS model (e.g. a chat model).
-                self.log(f"  ⚠ Hook skipped — TTS failed: {hook_err}")
-                self.log(f"     Continuing without hook. Configure Hook Maker with a TTS-capable model (e.g. OpenAI tts-1).")
+                self.log(f"  ❌ Hook skipped — TTS failed: {hook_err}")
+                self.log(f"     Provider: {getattr(self, 'tts_provider', '?')}")
+                self.log(f"     API Key: {str(getattr(self, 'tts_api_key', ''))[:8]}...")
+                self.log(f"     Model: {self.tts_model}, Base URL: {str(getattr(self, 'tts_client', self).base_url)}")
+                self.log(f"     ⚠ Continuing without hook. Fix Hook Maker settings in Settings → AI API Settings → Hook Maker.")
+                self.set_progress(f"⚠ Hook TTS failed: {hook_err}", 0)
                 hook_duration = 0
-                add_hook = False  # fall through to the "skipped hook" path below
+                add_hook = False
             
             if add_hook:
                 # Verify hooked file was created
@@ -3701,254 +3651,13 @@ Transcript:
         return [int(round(x)) for x in smoothed]
     
     def add_hook(self, input_path: str, hook_text: str, output_path: str) -> float:
-        """Add hook scene at the beginning with multi-line yellow text (Fajar Sadboy style)"""
-        
-        # Report TTS character usage
-        self.report_tokens(0, 0, 0, len(hook_text))
-        
-        # Generate TTS audio
-        try:
-            if getattr(self, "tts_provider", "openai") == "elevenlabs":
-                audio_bytes = self._generate_tts_elevenlabs(hook_text)
-            else:
-                tts_kwargs = self._build_tts_kwargs(hook_text)
-                tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
-                audio_bytes = tts_response.content
-        except APIConnectionError as e:
-            self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
-            raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
-        except RateLimitError as e:
-            self.log(f"  ❌ TTS API Rate Limit: {e}")
-            raise Exception(f"TTS API rate limit exceeded!\n\nPlease wait a moment and try again.\nDetails: {e}")
-        except APIStatusError as e:
-            self.log(f"  ❌ TTS API Error (HTTP {e.status_code}): {e.message}")
-            self.log(f"     Model: {self.tts_model}, Base URL: {self.tts_client.base_url}")
-            raise Exception(
-                f"TTS (Hook) API Error!\n\n"
-                f"Status: {e.status_code}\n"
-                f"Message: {e.message}\n"
-                f"Model: {self.tts_model}\n"
-                f"Base URL: {self.tts_client.base_url}\n\n"
-                f"Check your Hook Maker API settings."
-            )
-        except Exception as e:
-            self.log(f"  ❌ TTS API Unexpected Error: {type(e).__name__}: {e}")
-            raise Exception(f"TTS (Hook) generation failed!\n\nError: {type(e).__name__}: {e}\nModel: {self.tts_model}")
-        
-        tts_file = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False).name
-        with open(tts_file, 'wb') as f:
-            f.write(audio_bytes)
-        
-        # Get TTS duration using ffprobe
-        probe_cmd = [
-            self.ffmpeg_path, "-i", tts_file,
-            "-f", "null", "-"
-        ]
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
-        
-        if duration_match:
-            h, m, s = duration_match.groups()
-            hook_duration = int(h) * 3600 + int(m) * 60 + float(s) + 0.5
-        else:
-            hook_duration = 3.0
-        
-        # Format hook text: uppercase, split into lines (max 3 words per line for better visibility)
-        hook_upper = hook_text.upper()
-        words = hook_upper.split()
-        
-        # Split into lines (max 3 words per line - Fajar Sadboy style)
-        lines = []
-        current_line = []
-        for word in words:
-            current_line.append(word)
-            if len(current_line) >= 3:
-                lines.append(' '.join(current_line))
-                current_line = []
-        if current_line:
-            lines.append(' '.join(current_line))
-        
-        # Get input video info
-        probe_cmd = [self.ffmpeg_path, "-i", input_path]
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        
-        # Extract fps
-        fps_match = re.search(r'(\d+(?:\.\d+)?)\s*fps', result.stderr)
-        fps = float(fps_match.group(1)) if fps_match else 30
-        
-        # Extract resolution
-        res_match = re.search(r'(\d{3,4})x(\d{3,4})', result.stderr)
-        if res_match:
-            width, height = int(res_match.group(1)), int(res_match.group(2))
-        else:
-            width, height = 1080, 1920
-        
-        # Create hook video: freeze first frame + TTS audio + text overlay
-        hook_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
-        
-        # Build drawtext filter for each line
-        # Style: Yellow/gold text on white background box
-        drawtext_filters = []
-        line_height = 85  # pixels between lines
-        font_size = 58
-        total_text_height = len(lines) * line_height
-        start_y = (height // 3) - (total_text_height // 2)  # Position at upper third
-        
-        for i, line in enumerate(lines):
-            # Escape special characters for FFmpeg drawtext
-            escaped_line = line.replace("'", "'\\''").replace(":", "\\:").replace("\\", "\\\\")
-            y_pos = start_y + (i * line_height)
-            
-            # Yellow/gold text with white box background
-            font_path = self._get_ffmpeg_font_path()
-            drawtext_filters.append(
-                f"drawtext=text='{escaped_line}':"
-                f"{font_path}"
-                f"fontsize={font_size}:"
-                f"fontcolor=#FFD700:"  # Golden yellow
-                f"box=1:"
-                f"boxcolor=white@0.95:"  # White background
-                f"boxborderw=12:"  # Padding around text
-                f"x=(w-text_w)/2:"
-                f"y={y_pos}"
-            )
-        
-        filter_chain = ",".join(drawtext_filters)
-        
-        # Get encoder args
-        encoder_args = self.get_video_encoder_args()
-        
-        # Step 1: Create hook video with frozen frame + text + TTS audio
-        # Use -t to set exact duration, freeze first frame
-        cmd = [
-            self.ffmpeg_path, "-y",
-            "-i", input_path,
-            "-i", tts_file,
-            "-filter_complex",
-            f"[0:v]trim=0:0.04,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB,{filter_chain},trim=0:{hook_duration},setpts=PTS-STARTPTS[v];"
-            f"[1:a]aresample=44100,apad=whole_dur={hook_duration}[a]",
-            "-map", "[v]",
-            "-map", "[a]",
-            *encoder_args,
-            "-r", str(fps),
-            "-s", f"{width}x{height}",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-t", str(hook_duration),
-            hook_video
-        ]
-        self.log_ffmpeg_command(cmd, "Create Hook Video")
-        result = self._run_ffmpeg_subprocess(cmd)
-        
-        if result.returncode != 0:
-            error_lines = result.stderr.split('\n') if result.stderr else []
-            actual_errors = [line for line in error_lines if 'error' in line.lower()]
-            error_msg = '\n'.join(actual_errors[-3:]) if actual_errors else "Unknown error"
-            raise Exception(f"Failed to create hook video: {error_msg}")
-        
-        # Step 2: Re-encode main video to EXACT same format (critical for concat)
-        main_reencoded = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False).name
-        cmd = [
-            self.ffmpeg_path, "-y",
-            "-i", input_path,
-            *encoder_args,
-            "-r", str(fps),
-            "-s", f"{width}x{height}",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
-            main_reencoded
-        ]
-        self.log_ffmpeg_command(cmd, "Re-encode Main Video")
-        result = self._run_ffmpeg_subprocess(cmd)
-        
-        if result.returncode != 0:
-            error_lines = result.stderr.split('\n') if result.stderr else []
-            actual_errors = [line for line in error_lines if 'error' in line.lower()]
-            error_msg = '\n'.join(actual_errors[-3:]) if actual_errors else "Unknown error"
-            raise Exception(f"Failed to re-encode main video: {error_msg}")
-        
-        # Step 3: Concatenate using concat demuxer (more reliable than filter_complex)
-        concat_list = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False).name
-        with open(concat_list, 'w') as f:
-            f.write(f"file '{hook_video.replace(chr(92), '/')}'\n")
-            f.write(f"file '{main_reencoded.replace(chr(92), '/')}'\n")
-        
-        cmd = [
-            self.ffmpeg_path, "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_list,
-            "-c", "copy",
-            output_path
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        
-        # If concat demuxer fails, try filter_complex as fallback
-        if result.returncode != 0:
-            # Extract actual error message (skip ffmpeg version info)
-            error_lines = result.stderr.split('\n') if result.stderr else []
-            actual_errors = [line for line in error_lines if 'error' in line.lower() or 'invalid' in line.lower() or 'failed' in line.lower()]
-            error_summary = '\n'.join(actual_errors[-3:]) if actual_errors else "Unknown concat error"
-            
-            self.log(f"  Concat demuxer failed: {error_summary[:100]}")
-            self.log(f"  Trying filter_complex fallback...")
-            
-            cmd = [
-                self.ffmpeg_path, "-y",
-                "-i", hook_video,
-                "-i", main_reencoded,
-                "-filter_complex",
-                "[0:v:0][0:a:0][1:v:0][1:a:0]concat=n=2:v=1:a=1[outv][outa]",
-                "-map", "[outv]",
-                "-map", "[outa]",
-                *encoder_args,
-                "-c:a", "aac",
-                "-b:a", "192k",
-                output_path
-            ]
-            self.log_ffmpeg_command(cmd, "Concat Hook (filter_complex fallback)")
-            result = self._run_ffmpeg_subprocess(cmd)
-            
-            if result.returncode != 0:
-                # Extract actual error, not version info
-                error_lines = result.stderr.split('\n') if result.stderr else []
-                actual_errors = [line for line in error_lines if 'error' in line.lower() or 'invalid' in line.lower() or 'failed' in line.lower()]
-                error_msg = '\n'.join(actual_errors[-3:]) if actual_errors else result.stderr[-200:] if result.stderr else "Unknown error"
-                raise Exception(f"Failed to concatenate hook video: {error_msg}")
-        
-        # Cleanup
-        try:
-            os.unlink(tts_file)
-        except Exception as e:
-            pass  # Ignore cleanup errors
-        
-        try:
-            os.unlink(hook_video)
-        except Exception as e:
-            pass
-        
-        try:
-            os.unlink(main_reencoded)
-        except Exception as e:
-            pass
-        
-        try:
-            os.unlink(concat_list)
-        except Exception as e:
-            pass
-        
-        # Verify output was created
-        if not os.path.exists(output_path):
-            raise Exception(f"Failed to create hook video at {output_path}")
-        
-        return hook_duration
-    
+        """Add hook scene — delegates to add_hook_with_progress with PIL-based rendering."""
+        return self.add_hook_with_progress(input_path, hook_text, output_path, lambda p: None)
+
+    def add_hook_custom_audio(self, input_path: str, hook_text: str, output_path: str, audio_path: str) -> float:
+        """Add hook scene using a user-provided audio file — delegates to add_hook_with_progress."""
+        return self.add_hook_with_progress(input_path, hook_text, output_path, lambda p: None, audio_path=audio_path)
+
     def add_captions_api(self, input_path: str, output_path: str, audio_source: str = None, time_offset: float = 0):
         """Add CapCut-style captions using OpenAI Whisper API
         
@@ -3999,6 +3708,7 @@ Transcript:
             h, m, s = duration_match.groups()
             audio_duration = int(h) * 3600 + int(m) * 60 + float(s)
             self.report_tokens(0, 0, audio_duration, 0)
+            self._track_model_usage(self.whisper_model, "Caption Maker (Whisper)", audio_seconds=audio_duration)
         
         # Transcribe using Whisper API with word-level timestamps
         # (raw HTTP for proxy compatibility)
@@ -4931,61 +4641,78 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             print(f"[WARNING] Failed to cleanup temp video: {e}")
             sys.stdout.flush()
     
-    def add_hook_with_progress(self, input_path: str, hook_text: str, output_path: str, progress_callback) -> float:
-        """Add hook scene at the beginning with progress tracking"""
+    def add_hook_with_progress(self, input_path: str, hook_text: str, output_path: str, progress_callback, audio_path: str = None) -> float:
+        """Add hook scene at the beginning with progress tracking.
         
-        # Report TTS character usage
-        self.report_tokens(0, 0, 0, len(hook_text))
-        
-        # Generate TTS audio (10% progress)
-        progress_callback(0.1)
-        try:
-            if getattr(self, "tts_provider", "openai") == "elevenlabs":
-                audio_bytes = self._generate_tts_elevenlabs(hook_text)
+        If audio_path is provided, use that audio file instead of generating TTS.
+        """
+        if audio_path:
+            self.log(f"  Using custom audio: {audio_path}")
+            progress_callback(0.1)
+            tts_file = audio_path
+            probe_cmd = [self.ffmpeg_path, "-i", tts_file, "-f", "null", "-"]
+            result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+            duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
+            if duration_match:
+                h, m, s = duration_match.groups()
+                hook_duration = int(h) * 3600 + int(m) * 60 + float(s) + 0.5
             else:
-                tts_kwargs = self._build_tts_kwargs(hook_text)
-                tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
-                audio_bytes = tts_response.content
-        except APIConnectionError as e:
-            self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
-            raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
-        except RateLimitError as e:
-            self.log(f"  ❌ TTS API Rate Limit: {e}")
-            raise Exception(f"TTS API rate limit exceeded!\n\nPlease wait a moment and try again.\nDetails: {e}")
-        except APIStatusError as e:
-            self.log(f"  ❌ TTS API Error (HTTP {e.status_code}): {e.message}")
-            self.log(f"     Model: {self.tts_model}, Base URL: {self.tts_client.base_url}")
-            raise Exception(
-                f"TTS (Hook) API Error!\n\n"
-                f"Status: {e.status_code}\n"
-                f"Message: {e.message}\n"
-                f"Model: {self.tts_model}\n"
-                f"Base URL: {self.tts_client.base_url}\n\n"
-                f"Check your Hook Maker API settings."
-            )
-        except Exception as e:
-            self.log(f"  ❌ TTS API Unexpected Error: {type(e).__name__}: {e}")
-            raise Exception(f"TTS (Hook) generation failed!\n\nError: {type(e).__name__}: {e}\nModel: {self.tts_model}")
-        
-        tts_file = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False).name
-        with open(tts_file, 'wb') as f:
-            f.write(audio_bytes)
-        
-        progress_callback(0.2)
-        
-        # Get TTS duration using ffprobe
-        probe_cmd = [
-            self.ffmpeg_path, "-i", tts_file,
-            "-f", "null", "-"
-        ]
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
-        
-        if duration_match:
-            h, m, s = duration_match.groups()
-            hook_duration = int(h) * 3600 + int(m) * 60 + float(s) + 0.5
+                hook_duration = 3.0
+            progress_callback(0.2)
         else:
-            hook_duration = 3.0
+            # Report TTS character usage
+            self.report_tokens(0, 0, 0, len(hook_text))
+            self._track_model_usage(self.tts_model, "Hook Voice (TTS)", tts_chars=len(hook_text))
+            
+            # Generate TTS audio (10% progress)
+            progress_callback(0.1)
+            try:
+                if getattr(self, "tts_provider", "openai") == "elevenlabs":
+                    audio_bytes = self._generate_tts_elevenlabs(hook_text)
+                else:
+                    tts_kwargs = self._build_tts_kwargs(hook_text)
+                    tts_response = self.tts_client.audio.speech.create(**tts_kwargs)
+                    audio_bytes = tts_response.content
+            except APIConnectionError as e:
+                self.log(f"  ❌ TTS API Connection Error: Could not connect to {self.tts_client.base_url}")
+                raise Exception(f"TTS API connection failed!\n\nCould not connect to: {self.tts_client.base_url}\nError: {e}")
+            except RateLimitError as e:
+                self.log(f"  ❌ TTS API Rate Limit: {e}")
+                raise Exception(f"TTS API rate limit exceeded!\n\nPlease wait a moment and try again.\nDetails: {e}")
+            except APIStatusError as e:
+                self.log(f"  ❌ TTS API Error (HTTP {e.status_code}): {e.message}")
+                self.log(f"     Model: {self.tts_model}, Base URL: {self.tts_client.base_url}")
+                raise Exception(
+                    f"TTS (Hook) API Error!\n\n"
+                    f"Status: {e.status_code}\n"
+                    f"Message: {e.message}\n"
+                    f"Model: {self.tts_model}\n"
+                    f"Base URL: {self.tts_client.base_url}\n\n"
+                    f"Check your Hook Maker API settings."
+                )
+            except Exception as e:
+                self.log(f"  ❌ TTS API Unexpected Error: {type(e).__name__}: {e}")
+                raise Exception(f"TTS (Hook) generation failed!\n\nError: {type(e).__name__}: {e}\nModel: {self.tts_model}")
+            
+            tts_file = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False).name
+            with open(tts_file, 'wb') as f:
+                f.write(audio_bytes)
+            
+            progress_callback(0.2)
+            
+            # Get TTS duration using ffprobe
+            probe_cmd = [
+                self.ffmpeg_path, "-i", tts_file,
+                "-f", "null", "-"
+            ]
+            result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+            duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
+            
+            if duration_match:
+                h, m, s = duration_match.groups()
+                hook_duration = int(h) * 3600 + int(m) * 60 + float(s) + 0.5
+            else:
+                hook_duration = 3.0
         
         # Format hook text
         hook_upper = hook_text.upper()
@@ -5086,8 +4813,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         font_size_frac = float(style.get("font_size", 0.054))
         font_color_hex = style.get("font_color", "#FFD700")
+        bg_enabled = bool(style.get("bg_enabled", True))
         bg_color_hex = style.get("bg_color", "#FFFFFF")
         corner_radius = int(style.get("corner_radius", 0))
+        stroke_enabled = bool(style.get("stroke_enabled", False))
+        stroke_color_hex = style.get("stroke_color", "#000000")
         pos_x = float(style.get("position_x", 0.5))
         pos_y = float(style.get("position_y", 0.333))
         user_font_path = style.get("font_path") or ""
@@ -5111,6 +4841,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         font_color_rgb = _hex_to_rgb(font_color_hex)
         bg_color_rgb = _hex_to_rgb(bg_color_hex)
+        stroke_color_rgb = _hex_to_rgb(stroke_color_hex)
+        # Stroke width scales with font size; only meaningful when enabled.
+        stroke_width_px = max(1, int(font_px * 0.06)) if stroke_enabled else 0
 
         # Per-line geometry
         padding = max(10, int(font_px * 0.22))
@@ -5153,19 +4886,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             box_x2 = box_x1 + box_w
             box_y2 = box_y1 + box_h
 
-            if corner_radius > 0 and hasattr(draw, "rounded_rectangle"):
-                # Clamp radius so it never exceeds half the smaller dimension
-                r = min(corner_radius, box_w // 2, box_h // 2)
-                draw.rounded_rectangle(
-                    [box_x1, box_y1, box_x2, box_y2],
-                    radius=r,
-                    fill=(*bg_color_rgb, 255),
-                )
-            else:
-                draw.rectangle(
-                    [box_x1, box_y1, box_x2, box_y2],
-                    fill=(*bg_color_rgb, 255),
-                )
+            if bg_enabled:
+                if corner_radius > 0 and hasattr(draw, "rounded_rectangle"):
+                    # Clamp radius so it never exceeds half the smaller dimension
+                    r = min(corner_radius, box_w // 2, box_h // 2)
+                    draw.rounded_rectangle(
+                        [box_x1, box_y1, box_x2, box_y2],
+                        radius=r,
+                        fill=(*bg_color_rgb, 255),
+                    )
+                else:
+                    draw.rectangle(
+                        [box_x1, box_y1, box_x2, box_y2],
+                        fill=(*bg_color_rgb, 255),
+                    )
 
             # PIL draws text at the top-left of the glyph bounding box;
             # subtract bbox[0]/[1] so the glyphs sit cleanly inside the padding.
@@ -5176,6 +4910,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 m["text"],
                 font=pil_font,
                 fill=(*font_color_rgb, 255),
+                stroke_width=stroke_width_px,
+                stroke_fill=(*stroke_color_rgb, 255) if stroke_width_px else None,
             )
 
             cur_y = box_y2 + line_spacing
@@ -5322,9 +5058,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             progress_callback(1.0)
         
-        # Cleanup
-        for path in (tts_file, hook_video, main_reencoded, concat_list,
-                     bg_video, overlay_video, overlay_png):
+        # Cleanup (skip deleting user-provided custom audio file)
+        cleanup_paths = [hook_video, main_reencoded, concat_list,
+                         bg_video, overlay_video, overlay_png]
+        if not audio_path:
+            cleanup_paths.append(tts_file)
+        for path in cleanup_paths:
             try:
                 if path and os.path.exists(path):
                     os.unlink(path)
@@ -5382,6 +5121,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             h, m, s = duration_match.groups()
             audio_duration = int(h) * 3600 + int(m) * 60 + float(s)
             self.report_tokens(0, 0, audio_duration, 0)
+            self._track_model_usage(self.whisper_model, "Caption Maker (Whisper)", audio_seconds=audio_duration)
         
         if progress_callback:
             progress_callback(0.3)

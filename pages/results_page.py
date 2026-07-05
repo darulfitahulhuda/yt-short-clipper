@@ -14,19 +14,22 @@ from PIL import Image
 import cv2
 
 from dialogs.youtube_upload import YouTubeUploadDialog
+from utils.logger import debug_log
 
 
 class ResultsPage(ctk.CTkFrame):
     """Results page - view clips created in current session"""
     
-    def __init__(self, parent, config, client, on_back_callback, on_home_callback, open_output_callback, get_youtube_client=None):
+    def __init__(self, parent, config, client, on_back_callback, on_home_callback, open_output_callback, get_youtube_client=None, token_usage_callback=None, app=None):
         super().__init__(parent)
         self.config = config
         self.client = client
+        self.app = app
         self.get_youtube_client = get_youtube_client or (lambda: client)
         self.on_back = on_back_callback
         self.on_home = on_home_callback
         self.open_output = open_output_callback
+        self.token_usage_callback = token_usage_callback
         self.default_back_callback = on_back_callback  # Store default
         
         self.created_clips = []
@@ -37,6 +40,12 @@ class ResultsPage(ctk.CTkFrame):
     def set_back_callback(self, callback):
         """Change the back button callback dynamically"""
         self.on_back = callback
+    
+    def show_token_usage(self):
+        """Open the Token Usage dialog showing per-model usage breakdown"""
+        from dialogs.token_usage_dialog import TokenUsageDialog
+        usage_by_model = self.token_usage_callback() if self.token_usage_callback else {}
+        TokenUsageDialog(self, usage_by_model)
     
     def create_ui(self):
         """Create the results page UI"""
@@ -54,6 +63,11 @@ class ResultsPage(ctk.CTkFrame):
         self.batch_btn = ctk.CTkButton(header, text="📤 Upload All to YT", height=32,
             fg_color="#c4302b", hover_color="#ff0000", command=self.batch_upload_to_youtube)
         self.batch_btn.pack(side="right")
+
+        # Token usage button (top right)
+        self.token_usage_btn = ctk.CTkButton(header, text="🔢 Token Usage", height=32,
+            fg_color="#34495e", hover_color="#2c3e50", command=self.show_token_usage)
+        self.token_usage_btn.pack(side="right", padx=(0, 8))
 
         # Clips list (scrollable)
         self.clips_frame = ctk.CTkScrollableFrame(self, height=450)
@@ -191,6 +205,16 @@ class ResultsPage(ctk.CTkFrame):
             fg_color="#8e44ad", hover_color="#9b59b6",
             command=lambda c=clip: self.add_seo_for_clip(c)).pack(side="left", padx=2)
         
+        # Hook button (add/regenerate TTS hook)
+        ctk.CTkButton(btn_frame, text="🎤 Hook", width=60, height=30, 
+            fg_color="#e67e22", hover_color="#d35400",
+            command=lambda c=clip: self.add_hook_to_clip(c)).pack(side="left", padx=2)
+
+        # Custom audio hook button (upload your own MP3)
+        ctk.CTkButton(btn_frame, text="🎤 MP3", width=60, height=30, 
+            fg_color="#8e44ad", hover_color="#7d3c98",
+            command=lambda c=clip: self.add_hook_custom_audio(c)).pack(side="left", padx=2)
+
         # Credit editor button
         ctk.CTkButton(btn_frame, text="🏷️ Credit", width=60, height=30, 
             fg_color="#16a085", hover_color="#1abc9c",
@@ -328,6 +352,160 @@ class ResultsPage(ctk.CTkFrame):
         except Exception as e:
             messagebox.showerror("Error", f"Could not open SEO metadata:\n{str(e)}")
     
+    def add_hook_to_clip(self, clip: dict):
+        """Add or regenerate TTS hook on an existing clip."""
+        hook_text = clip.get("hook_text", "")
+        if not hook_text:
+            messagebox.showerror("Error", "No hook text available for this clip.\nSet hook text via SEO metadata first.")
+            return
+
+        video_path = clip["video"]
+        if not Path(video_path).exists():
+            messagebox.showerror("Error", "Video file not found.")
+            return
+
+        output_path = Path(clip["folder"]) / "master_hooked.mp4"
+        backed_up = False
+
+        import threading as _th
+        def worker():
+            try:
+                import copy
+                from pathlib import Path as _P
+                from utils.helpers import get_ffmpeg_path
+                from clipper_core import AutoClipperCore
+
+                ai_providers = copy.deepcopy(self.config.get("ai_providers", {}))
+                ffmpeg_path = get_ffmpeg_path()
+                hook_style = self.config.get("hook_style", {})
+
+                # Backup master.mp4 first time
+                nonlocal backed_up
+                orig = _P(video_path)
+                backup = orig.with_suffix(".mp4.bak")
+                if not backup.exists():
+                    import shutil
+                    shutil.copy(str(orig), str(backup))
+                    backed_up = True
+
+                core = AutoClipperCore(
+                    client=self.client,
+                    ffmpeg_path=ffmpeg_path,
+                    output_dir=str(_P(clip["folder"]).parent),
+                    ai_providers=ai_providers,
+                    hook_style_settings=hook_style,
+                    log_callback=lambda m: debug_log(f"[Add Hook] {m}"),
+                )
+
+                self.after(0, lambda: debug_log(f"[Add Hook] Generating hook TTS for: {clip['title'][:40]}"))
+
+                hook_duration = core.add_hook(str(video_path), hook_text, str(output_path))
+
+                if output_path.exists():
+                    # Update data.json
+                    data_file = _P(clip["folder"]) / "data.json"
+                    if data_file.exists():
+                        try:
+                            with open(data_file, "r", encoding="utf-8") as f:
+                                data = json.load(f)
+                        except Exception:
+                            data = {}
+                        data["has_hook"] = True
+                        data["hooked_video"] = str(output_path)
+                        with open(data_file, "w", encoding="utf-8") as f:
+                            json.dump(data, f, indent=2, ensure_ascii=False)
+
+                    self.after(0, lambda d=hook_duration: messagebox.showinfo(
+                        "Hook Added",
+                        f"Hook added successfully!\n\nDuration: {d:.1f}s\nSaved as: master_hooked.mp4\n\n"
+                        f"Original master.mp4 backed up as master.mp4.bak"
+                    ))
+                else:
+                    self.after(0, lambda: messagebox.showerror("Error", "Hook video was not created."))
+
+            except Exception as e:
+                err = str(e)
+                debug_log(f"[Add Hook] Failed: {err}")
+                self.after(0, lambda msg=err: messagebox.showerror("Hook Failed", msg))
+
+        _th.Thread(target=worker, daemon=True).start()
+
+    def add_hook_custom_audio(self, clip: dict):
+        """Add hook using a user-selected MP3 file instead of TTS."""
+        hook_text = clip.get("hook_text", "")
+        if not hook_text:
+            messagebox.showerror("Error", "No hook text available. Set it via SEO metadata first.")
+            return
+
+        from tkinter import filedialog
+        audio_path = filedialog.askopenfilename(
+            title="Select voice-over MP3 file",
+            filetypes=[("Audio files", "*.mp3 *.wav *.m4a *.ogg"), ("All files", "*.*")]
+        )
+        if not audio_path:
+            return
+
+        video_path = clip["video"]
+        if not Path(video_path).exists():
+            messagebox.showerror("Error", "Video file not found.")
+            return
+
+        output_path = Path(clip["folder"]) / "master_hooked.mp4"
+
+        import threading as _th
+        def worker():
+            try:
+                import copy
+                from pathlib import Path as _P
+                from utils.helpers import get_ffmpeg_path
+                from clipper_core import AutoClipperCore
+
+                ai_providers = copy.deepcopy(self.config.get("ai_providers", {}))
+                ffmpeg_path = get_ffmpeg_path()
+                hook_style = self.config.get("hook_style", {})
+
+                core = AutoClipperCore(
+                    client=self.client,
+                    ffmpeg_path=ffmpeg_path,
+                    output_dir=str(_P(clip["folder"]).parent),
+                    ai_providers=ai_providers,
+                    hook_style_settings=hook_style,
+                    log_callback=lambda m: debug_log(f"[Custom Hook] {m}"),
+                )
+
+                self.after(0, lambda: debug_log(f"[Custom Hook] Using audio: {audio_path}"))
+
+                hook_duration = core.add_hook_custom_audio(
+                    str(video_path), hook_text, str(output_path), audio_path
+                )
+
+                if output_path.exists():
+                    data_file = _P(clip["folder"]) / "data.json"
+                    if data_file.exists():
+                        try:
+                            with open(data_file, "r", encoding="utf-8") as f:
+                                data = json.load(f)
+                        except Exception:
+                            data = {}
+                        data["has_hook"] = True
+                        data["hooked_video"] = str(output_path)
+                        with open(data_file, "w", encoding="utf-8") as f:
+                            json.dump(data, f, indent=2, ensure_ascii=False)
+
+                    self.after(0, lambda d=hook_duration: messagebox.showinfo(
+                        "Hook Added",
+                        f"Custom hook added!\n\nDuration: {d:.1f}s\nSaved as: master_hooked.mp4"
+                    ))
+                else:
+                    self.after(0, lambda: messagebox.showerror("Error", "Hook video was not created."))
+
+            except Exception as e:
+                err = str(e)
+                debug_log(f"[Custom Hook] Failed: {err}")
+                self.after(0, lambda msg=err: messagebox.showerror("Hook Failed", msg))
+
+        _th.Thread(target=worker, daemon=True).start()
+
     def upload_to_repliz(self, clip: dict):
         """Open Repliz upload dialog for a clip"""
         try:

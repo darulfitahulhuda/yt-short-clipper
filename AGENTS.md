@@ -106,12 +106,3 @@ pyinstaller build.spec
 
 
 
-Siapa sangka ternyata pesona Reza Arap sebagai MC Sweet 17 jaman dulu ada di mulutnya yang super blak-blakan! 😂
-
-Sambil tiduran santai bareng Bang Radit, Garry Ang ceritain masa lalu Reza Arap yang sering bikin kaget ibu-ibu dan orang tua gara-gara berani ngomong kotor pas nge-MC acara ulang tahun. Bukannya di-cancel, keunikannya ini malah bikin Arap makin laku sampai sukses bikin Event Organizer (EO) sendiri!
-
-Saking niatnya jualan event, Garry yang waktu itu masih SMA di Penabur sampai diajak jadi tim promosi dengan iming-iming bonus dapet iPhone kalau tembus target lho! Gila ya hustle culture-nya udah ada dari dulu.
-
-Tonton cerita selengkapnya soal circle pertemanan mereka di channel Raditya Dika!
-
-#RezaArap #GarryAng #RadityaDika #CeritaMasaLalu #MCSweet17 #Marapton #ShortsIndonesia #PodcastLucu #PodcastIndonesia #AnakPenabur

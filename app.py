@@ -71,6 +71,10 @@ class YTShortClipperApp(ctk.CTk):
         self.processing = False
         self.cancelled = False
         self.token_usage = {"gpt_input": 0, "gpt_output": 0, "whisper_seconds": 0, "tts_chars": 0}
+        # Per-model usage breakdown (merged across all AutoClipperCore instances
+        # used during the current session — e.g. phase-1 highlight finding core
+        # and phase-2 clip-processing core). Keyed by model name.
+        self.token_usage_by_model = {}
         self.youtube_connected = False
         self.youtube_channel = None
         self.ytdlp_path = get_ytdlp_path()  # NEW: Store yt-dlp path for subtitle fetching
@@ -575,7 +579,9 @@ class YTShortClipperApp(ctk.CTk):
             lambda: self.show_page("home"),
             self.open_output,
             lambda: self.show_page("session_browser"),
-            self.show_seo_metadata
+            self.show_seo_metadata,
+            self.upload_session_to_youtube,
+            self.upload_session_to_facebook
         )
     
     def create_highlight_selection_page(self):
@@ -583,7 +589,8 @@ class YTShortClipperApp(ctk.CTk):
         self.pages["highlight_selection"] = HighlightSelectionPage(
             self.container,
             lambda: self.show_page("home"),  # Back to home
-            self.process_selected_highlights  # Process callback
+            self.process_selected_highlights,  # Process callback
+            config=self.config  # Pass config for custom_audio_enabled toggle
         )
     
     def create_manual_clip_page(self):
@@ -613,7 +620,9 @@ class YTShortClipperApp(ctk.CTk):
             lambda: self.show_page("processing"),
             lambda: self.show_page("home"),
             self.open_output,
-            self.get_youtube_client
+            self.get_youtube_client,
+            token_usage_callback=lambda: self.token_usage_by_model,
+            app=self
         )
     
     def create_settings_page(self):
@@ -738,12 +747,9 @@ class YTShortClipperApp(ctk.CTk):
     
     def on_settings_saved(self, updated_config):
         """Handle settings saved - accepts config dict"""
-        # Update internal config
+        # ConfigManager already saved by settings_page._on_settings_saved.
+        # Only update the OpenAI client so the new key takes effect immediately.
         if isinstance(updated_config, dict):
-            self.config.config.update(updated_config)
-            self.config.save()
-            
-            # Update OpenAI client if highlight_finder config changed
             ai_providers = updated_config.get("ai_providers", {})
             hf_config = ai_providers.get("highlight_finder", {})
             if hf_config.get("api_key"):
@@ -1208,6 +1214,7 @@ class YTShortClipperApp(ctk.CTk):
         self.processing = True
         self.cancelled = False
         self.token_usage = {"gpt_input": 0, "gpt_output": 0, "whisper_seconds": 0, "tts_chars": 0}
+        self.token_usage_by_model = {}
         
         # Reset processing page UI
         self.pages["processing"].reset_ui()
@@ -1310,6 +1317,7 @@ class YTShortClipperApp(ctk.CTk):
             self._apply_advanced_tools(core)
             
             core.process(url, num_clips, add_captions=add_captions, add_hook=add_hook)
+            self._merge_token_usage_by_model(core)
             if not self.cancelled:
                 self.after(0, self.on_complete)
         except Exception as e:
@@ -1390,6 +1398,27 @@ class YTShortClipperApp(ctk.CTk):
         tts_chars = self.token_usage['tts_chars']
         self.pages["processing"].update_tokens(gpt_total, whisper_minutes, tts_chars)
     
+    def _merge_token_usage_by_model(self, core):
+        """Merge a finished AutoClipperCore instance's per-model usage breakdown
+        into the running session total (self.token_usage_by_model), so usage
+        from multi-phase flows (highlight finding + clip processing use
+        separate core instances) accumulates into a single summary."""
+        try:
+            for model_name, usage in getattr(core, "token_usage_by_model", {}).items():
+                entry = self.token_usage_by_model.setdefault(model_name, {
+                    "role": usage.get("role", model_name),
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "audio_seconds": 0.0,
+                    "tts_chars": 0,
+                })
+                entry["prompt_tokens"] += usage.get("prompt_tokens", 0)
+                entry["completion_tokens"] += usage.get("completion_tokens", 0)
+                entry["audio_seconds"] += usage.get("audio_seconds", 0.0)
+                entry["tts_chars"] += usage.get("tts_chars", 0)
+        except Exception:
+            pass
+    
     def run_find_highlights(self, url, num_clips, output_dir, model, subtitle_lang="id"):
         """NEW: Phase 1 - Find highlights only (don't process yet)"""
         try:
@@ -1428,6 +1457,7 @@ class YTShortClipperApp(ctk.CTk):
             try:
                 # Call find_highlights_only (returns session data - subtitle only, no video)
                 result = core.find_highlights_only(url, num_clips)
+                self._merge_token_usage_by_model(core)
             except SubtitleNotFoundError as snf:
                 # No subtitle found - can't proceed without video for Whisper
                 if self.cancelled:
@@ -1519,6 +1549,7 @@ class YTShortClipperApp(ctk.CTk):
         self.processing = True
         self.cancelled = False
         self.token_usage = {"gpt_input": 0, "gpt_output": 0, "whisper_seconds": 0, "tts_chars": 0}
+        self.token_usage_by_model = {}
         
         # Use the 3-step transcription layout (Download → Transcribe → Find Highlights)
         self.pages["processing"].switch_to_transcription_mode()
@@ -1576,6 +1607,7 @@ class YTShortClipperApp(ctk.CTk):
             self._apply_advanced_tools(core)
             
             result = core.find_highlights_only_with_whisper(url, num_clips)
+            self._merge_token_usage_by_model(core)
             
             if not self.cancelled and result:
                 self.session_data = result
@@ -1737,6 +1769,7 @@ class YTShortClipperApp(ctk.CTk):
         # Reset UI for clipping
         self.processing = True
         self.cancelled = False
+        self.token_usage_by_model = {}
         
         self.pages["clipping"].reset_ui()
         self.show_page("clipping")
@@ -1826,6 +1859,7 @@ class YTShortClipperApp(ctk.CTk):
                 add_captions=add_captions,
                 add_hook=add_hook
             )
+            self._merge_token_usage_by_model(core)
             
             if not self.cancelled:
                 self.after(0, self.on_clipping_complete)
@@ -1841,48 +1875,78 @@ class YTShortClipperApp(ctk.CTk):
                 self.after(0, lambda: self.on_clipping_error(error_msg))
     
     def process_selected_highlights(self, selected_highlights: list, add_captions: bool = False, add_hook: bool = False):
-        """NEW: Phase 2 - Process only selected highlights"""
+        """Phase 2: Process selected highlights.
+
+        New flow (has URL): launches per-clip threads for async processing;
+        cards pop up on the clipping page as each clip finishes.
+        Old flow (no URL, has video_path): falls back to sequential processing.
+        """
         if not self.session_data:
             messagebox.showerror("Error", "No session data available")
             return
         
-        # Check if session has URL (new flow) or video_path (old flow)
         has_url = bool(self.session_data.get("url", ""))
         has_video = bool(self.session_data.get("video_path", ""))
         
         if not has_url and not has_video:
-            messagebox.showerror("Error", 
+            messagebox.showerror("Error",
                 "This session is missing both URL and video path.\n\n"
                 "Please start a new session from the home page.")
             return
-        
+
         if not has_url and has_video:
-            # Old session format — check if video file still exists
             video_path = self.session_data["video_path"]
             if not Path(video_path).exists():
-                messagebox.showerror("Error", 
+                messagebox.showerror("Error",
                     "This is an old session and the video file no longer exists.\n\n"
                     "Please start a new session from the home page.")
                 return
-        
-        # Store enhancement options
+            # Fall through to sequential path below
+
         self.add_captions = add_captions
         self.add_hook = add_hook
-        
-        # Reset UI for clipping
         self.processing = True
         self.cancelled = False
-        
+
         # Reset clipping page UI
         self.pages["clipping"].reset_ui()
         self.show_page("clipping")
-        
-        # Start processing in background thread
-        threading.Thread(
-            target=self.run_process_selected,
-            args=(selected_highlights,),
-            daemon=True
-        ).start()
+
+        if has_url:
+            # ===== ASYNC PATH (new flow) =====
+            import queue as q_module
+            from async_processor import launch_async_clips
+
+            task_queue = q_module.Queue()
+            self._async_task_queue = task_queue
+
+            def log_async(msg):
+                debug_log(msg)
+                self.after(0, lambda: self.update_clipping_status(msg))
+
+            # Wire the clipping page to receive completed cards
+            self.pages["clipping"].set_task_queue(
+                task_queue, len(selected_highlights),
+                on_card_upload=lambda task, platform: self._upload_card_clip(task, platform),
+                on_card_seo=lambda task: self._generate_card_seo(task),
+                on_all_done=lambda: self._on_async_clipping_all_done(),
+            )
+
+            launch_async_clips(
+                app_ref=self,
+                highlights=selected_highlights,
+                task_queue=task_queue,
+                log_callback=log_async,
+                add_captions=add_captions,
+                add_hook=add_hook,
+            )
+        else:
+            # ===== SEQUENTIAL PATH (old flow, backward compat) =====
+            threading.Thread(
+                target=self.run_process_selected,
+                args=(selected_highlights,),
+                daemon=True
+            ).start()
     
     def run_process_selected(self, selected_highlights: list):
         """Process selected highlights in background thread"""
@@ -1978,6 +2042,8 @@ class YTShortClipperApp(ctk.CTk):
                 # Old flow (backward compat): process from existing video
                 # Use the old method signature with video_path
                 self._process_old_session(core, session_video_path, selected_highlights)
+            
+            self._merge_token_usage_by_model(core)
             
             if not self.cancelled:
                 self.after(0, self.on_clipping_complete)
@@ -2079,9 +2145,6 @@ class YTShortClipperApp(ctk.CTk):
         self.processing = False
         self.pages["processing"].on_complete()
         
-        # Reset back button to default (processing page)
-        self.pages["results"].set_back_callback(self.pages["results"].default_back_callback)
-        
         # Load created clips in results page
         self.pages["results"].load_clips()
 
@@ -2089,50 +2152,27 @@ class YTShortClipperApp(ctk.CTk):
         self._maybe_auto_generate_seo()
     
     def on_clipping_complete(self):
-        """Called when clipping completes successfully"""
+        """Called when sequential clipping completes successfully"""
         self.processing = False
         self.pages["clipping"].on_complete()
-
-        # Auto-generate SEO metadata (title, description, trending tags)
         self._maybe_auto_generate_seo()
-    
+
+    def _on_async_clipping_all_done(self):
+        """Called when ALL async per-clip threads have finished."""
+        self.processing = False
+        self._maybe_auto_generate_seo()
+
     def show_seo_metadata(self):
         """Open SEO metadata dialog for clips in the current session"""
         if not self.session_data:
             messagebox.showerror("Error", "No session data available")
             return
         
-        session_dir = Path(self.session_data.get("session_dir", ""))
-        clips_dir = session_dir / "clips"
-        
-        if not clips_dir.exists():
-            messagebox.showerror("Error", "No clips found in session")
-            return
-        
-        # Collect clip info from session clips folder
-        clips = []
-        clip_folders = sorted([d for d in clips_dir.iterdir() if d.is_dir()])
-        for folder in clip_folders:
-            data_file = folder / "data.json"
-            master_file = folder / "master.mp4"
-            if data_file.exists() and master_file.exists():
-                try:
-                    with open(data_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    clips.append({
-                        "folder": folder,
-                        "video": master_file,
-                        "title": data.get("title", "Untitled"),
-                        "hook_text": data.get("hook_text", data.get("title", "")),
-                    })
-                except:
-                    pass
-        
+        clips = self._session_clips()
         if not clips:
             messagebox.showerror("Error", "No processed clips found")
             return
         
-        # Get YouTube Title Maker client and config
         yt_client = self.get_youtube_client()
         ai_providers = self.config.get("ai_providers", {})
         yt_config = ai_providers.get("youtube_title_maker", {})
@@ -2142,6 +2182,304 @@ class YTShortClipperApp(ctk.CTk):
         from dialogs.seo_metadata import SEOMetadataDialog
         SEOMetadataDialog(self, clips, yt_client, model, temperature)
     
+    def _session_clips(self) -> list:
+        """Collect clip dicts from current session, same format as show_seo_metadata.
+        Returns list of {folder, video, title, hook_text} or empty list.
+        """
+        if not self.session_data:
+            return []
+        session_dir = Path(self.session_data.get("session_dir", ""))
+        clips_dir = session_dir / "clips"
+        if not clips_dir.exists():
+            return []
+        clips = []
+        for top in sorted(d for d in clips_dir.iterdir() if d.is_dir()):
+            # process_clip writes into top/{timestamp}-{index}/master.mp4
+            master_file = top / "master.mp4"
+            data_file = top / "data.json"
+            if data_file.exists() and master_file.exists():
+                pass  # flat layout
+            else:
+                # nested layout: search one level deeper
+                for sub in sorted(top.iterdir(), reverse=True):
+                    if sub.is_dir():
+                        master_file = sub / "master.mp4"
+                        data_file = sub / "data.json"
+                        if data_file.exists() and master_file.exists():
+                            break
+                else:
+                    continue
+            try:
+                with open(data_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                clips.append({
+                    "folder": master_file.parent,
+                    "video": master_file,
+                    "title": data.get("title", "Untitled"),
+                    "hook_text": data.get("hook_text", data.get("title", "")),
+                })
+            except:
+                pass
+        return clips
+
+    def upload_session_to_youtube(self):
+        """Upload all session clips to YouTube, one dialog at a time"""
+        from utils.logger import debug_log
+        debug_log("[Upload] upload_session_to_youtube called")
+        clips = self._session_clips()
+        if not clips:
+            debug_log("[Upload] _session_clips returned empty")
+            from utils.helpers import get_app_dir
+            debug_log(f"[Upload] session_data={self.session_data}")
+            if self.session_data:
+                sd = Path(self.session_data.get("session_dir", ""))
+                debug_log(f"[Upload] session_dir={sd}, clips_dir exists={ (sd/'clips').exists() }")
+            messagebox.showerror("Error",
+                "No processed clips found in this session.\n\n"
+                "Make sure clips were created successfully in:\n"
+                f"{Path(self.session_data.get('session_dir', '?')).resolve() if self.session_data else 'N/A'}")
+            return
+
+        try:
+            from youtube_uploader import YouTubeUploader
+            uploader = YouTubeUploader()
+            if not uploader.is_configured():
+                messagebox.showerror("Error", "YouTube not configured.\nPlease add client_secret.json to app folder.")
+                return
+            if not uploader.is_authenticated():
+                messagebox.showinfo("Connect YouTube", "Please connect your YouTube account first.\nGo to Settings → YouTube tab.")
+                return
+        except ImportError:
+            messagebox.showerror("Error", "YouTube upload module not available.\nInstall: pip install google-api-python-client google-auth-oauthlib")
+            return
+        except Exception as e:
+            messagebox.showerror("Error", f"YouTube error: {str(e)}")
+            return
+
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+
+        try:
+            from dialogs.youtube_upload import YouTubeUploadDialog
+            YouTubeUploadDialog(self, clips[0], yt_client, model, temperature)
+        except Exception as e:
+            messagebox.showerror("Upload Error", f"Failed to open YouTube dialog:\n{str(e)}")
+
+    def upload_session_to_facebook(self):
+        """Upload all session clips to Facebook, one dialog at a time"""
+        from utils.logger import debug_log
+        debug_log("[Upload] upload_session_to_facebook called")
+        clips = self._session_clips()
+        if not clips:
+            debug_log("[Upload] _session_clips returned empty")
+            messagebox.showerror("Error",
+                "No processed clips found in this session.\n\n"
+                f"Session dir: {self.session_data.get('session_dir', '?') if self.session_data else 'N/A'}")
+            return
+
+        try:
+            from facebook_uploader import FacebookUploader
+            fb = FacebookUploader()
+            if not fb.is_configured():
+                messagebox.showerror("Error", "Facebook not configured.\nPlease set App ID & App Secret in Settings → Facebook API.")
+                return
+            if not fb.is_authenticated():
+                messagebox.showinfo("Connect Facebook", "Please connect your Facebook account first.\nGo to Settings → Facebook API.")
+                return
+        except ImportError:
+            messagebox.showerror("Error", "Facebook upload module not available.\nInstall: pip install requests")
+            return
+        except Exception as e:
+            messagebox.showerror("Error", f"Facebook error: {str(e)}")
+            return
+
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+
+        try:
+            from dialogs.facebook_upload import FacebookUploadDialog
+            FacebookUploadDialog(self, clips[0], yt_client, model, temperature)
+        except Exception as e:
+            messagebox.showerror("Upload Error", f"Failed to open Facebook dialog:\n{str(e)}")
+
+    def _upload_single_clip_youtube(self, task):
+        """Open YouTube upload dialog for a single clip card."""
+        if not task or not task.video_path:
+            messagebox.showerror("Error", "No video file for this clip")
+            return
+        clip = {
+            "folder": task.folder,
+            "video": task.video_path,
+            "title": task.title,
+            "hook_text": task.hook_text,
+        }
+        try:
+            from youtube_uploader import YouTubeUploader
+            uploader = YouTubeUploader()
+            if not uploader.is_configured():
+                messagebox.showerror("Error", "YouTube not configured.\nPlease add client_secret.json to app folder.")
+                return
+            if not uploader.is_authenticated():
+                messagebox.showinfo("Connect YouTube", "Please connect your YouTube account first.\nGo to Settings → YouTube tab.")
+                return
+        except ImportError:
+            messagebox.showerror("Error", "YouTube upload module not available.\nInstall: pip install google-api-python-client google-auth-oauthlib")
+            return
+        except Exception as e:
+            messagebox.showerror("Error", f"YouTube error: {str(e)}")
+            return
+
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+
+        try:
+            from dialogs.youtube_upload import YouTubeUploadDialog
+            YouTubeUploadDialog(self, clip, yt_client, model, temperature)
+        except Exception as e:
+            messagebox.showerror("Upload Error", f"Failed to open YouTube dialog:\n{str(e)}")
+
+    def _upload_single_clip_facebook(self, task):
+        """Open Facebook upload dialog for a single clip card."""
+        if not task or not task.video_path:
+            messagebox.showerror("Error", "No video file for this clip")
+            return
+        clip = {
+            "folder": task.folder,
+            "video": task.video_path,
+            "title": task.title,
+            "hook_text": task.hook_text,
+        }
+        try:
+            from facebook_uploader import FacebookUploader
+            fb = FacebookUploader()
+            if not fb.is_configured():
+                messagebox.showerror("Error", "Facebook not configured.\nPlease set App ID & App Secret in Settings → Facebook API.")
+                return
+            if not fb.is_authenticated():
+                messagebox.showinfo("Connect Facebook", "Please connect your Facebook account first.\nGo to Settings → Facebook API.")
+                return
+        except ImportError:
+            messagebox.showerror("Error", "Facebook upload module not available.\nInstall: pip install requests")
+            return
+        except Exception as e:
+            messagebox.showerror("Error", f"Facebook error: {str(e)}")
+            return
+
+        yt_client = self.get_youtube_client()
+        ai_providers = self.config.get("ai_providers", {})
+        yt_config = ai_providers.get("youtube_title_maker", {})
+        model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+        temperature = self.config.get("temperature", 1.0)
+
+        try:
+            from dialogs.facebook_upload import FacebookUploadDialog
+            FacebookUploadDialog(self, clip, yt_client, model, temperature)
+        except Exception as e:
+            messagebox.showerror("Upload Error", f"Failed to open Facebook dialog:\n{str(e)}")
+
+    def _upload_card_clip(self, task, platform: str):
+        """Direct upload card clip — reads data.json for SEO metadata, no dialog."""
+        if not task or not task.video_path or not task.folder:
+            return
+        data_file = task.folder / "data.json"
+        if data_file.exists():
+            try:
+                with open(data_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        else:
+            data = {}
+        title = data.get("youtube_title") or data.get("title", "Untitled Clip")
+        description = data.get("youtube_description") or ""
+        tags = data.get("youtube_tags", [])
+        privacy = self.config.get("youtube_privacy", "private")
+
+        import threading
+        def do_upload():
+            try:
+                uploaded_youtube = False
+                uploaded_facebook = False
+                results = []
+
+                if platform == "youtube" or platform == "both":
+                    from youtube_uploader import YouTubeUploader
+                    yt = YouTubeUploader()
+                    if yt.is_configured() and yt.is_authenticated():
+                        res = yt.upload_video(
+                            str(task.video_path), title, description, tags,
+                            privacy_status=privacy
+                        )
+                        uploaded_youtube = True
+                        results.append(f"YouTube: {res.get('url', 'OK')}")
+                    else:
+                        results.append("YouTube: not configured")
+
+                if platform == "facebook" or platform == "both":
+                    from facebook_uploader import FacebookUploader
+                    fb = FacebookUploader()
+                    if fb.is_authenticated():
+                        res = fb.upload_reel(str(task.video_path), description or title)
+                        uploaded_facebook = True
+                        results.append(f"Facebook: OK")
+                    else:
+                        results.append("Facebook: not configured")
+
+                msg = "\n".join(results) if results else "No uploads performed."
+                self.after(0, lambda m=msg: messagebox.showinfo("Upload Complete", m))
+            except Exception as e:
+                self.after(0, lambda m=str(e): messagebox.showerror("Upload Failed", m))
+
+        threading.Thread(target=do_upload, daemon=True).start()
+
+    def _generate_card_seo(self, task):
+        """Generate SEO metadata for a clip card and save to data.json."""
+        if not task or not task.folder:
+            return
+        folder = task.folder
+        data_file = folder / "data.json"
+        if not data_file.exists():
+            return
+
+        import threading
+        def worker():
+            try:
+                from youtube_uploader import generate_seo_metadata
+                with open(data_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                title = data.get("title", "Untitled")
+                hook_text = data.get("hook_text", title)
+
+                yt_client = self.get_youtube_client()
+                ai_providers = self.config.get("ai_providers", {})
+                yt_config = ai_providers.get("youtube_title_maker", {})
+                model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
+                temperature = self.config.get("temperature", 1.0)
+
+                metadata = generate_seo_metadata(yt_client, title, hook_text, model, temperature)
+
+                data["youtube_title"] = metadata.get("title", title)
+                data["youtube_description"] = metadata.get("description", "")
+                data["youtube_tags"] = metadata.get("tags", [])
+                with open(data_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+
+                self.after(0, lambda t=title: messagebox.showinfo("SEO Generated",
+                    f"Title: {data.get('youtube_title', t)[:80]}"))
+            except Exception as e:
+                self.after(0, lambda msg=str(e): messagebox.showerror("SEO Failed", msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _resolve_session_clips_dir(self):
         """Resolve the clips directory for the current session/output.
 
@@ -2157,27 +2495,20 @@ class YTShortClipperApp(ctk.CTk):
         return output_dir if output_dir.exists() else None
 
     def _maybe_auto_generate_seo(self):
-        """Kick off automatic SEO generation after a clip is finished.
-
-        Runs only if Auto SEO is enabled in config. Executes in a background
-        thread so it never blocks the UI.
-        """
+        """Kick off automatic SEO generation after a clip is finished."""
         seo_config = self.config.get("auto_seo", {})
         if not seo_config.get("enabled", False):
             return
 
-        clips_dir = self._resolve_session_clips_dir()
-        if not clips_dir:
+        clips = self._session_clips()
+        if not clips:
             return
 
-        # Collect clips that have a data.json
-        clip_items = []
-        for folder in sorted(d for d in clips_dir.iterdir() if d.is_dir() and not d.name.startswith("_")):
-            data_file = folder / "data.json"
-            if data_file.exists():
-                clip_items.append(folder)
-
-        if not clip_items:
+        if not hasattr(self, "_auto_seo_done"):
+            self._auto_seo_done = set()
+        already_done = self._auto_seo_done
+        pending = [c for c in clips if str(c["folder"]) not in already_done]
+        if not pending:
             return
 
         yt_client = self.get_youtube_client()
@@ -2188,14 +2519,6 @@ class YTShortClipperApp(ctk.CTk):
         platform = seo_config.get("platform", "youtube")
         research_tags = seo_config.get("research_trending_tags", True)
         max_tags = int(seo_config.get("max_tags", 12))
-
-        # Mark clips already processed this run to avoid duplicate work on reload
-        if not hasattr(self, "_auto_seo_done"):
-            self._auto_seo_done = set()
-        already_done = self._auto_seo_done
-        pending = [f for f in clip_items if str(f) not in already_done]
-        if not pending:
-            return
 
         debug_log(f"[Auto SEO] Generating metadata for {len(pending)} clip(s)...")
 
@@ -2209,9 +2532,10 @@ class YTShortClipperApp(ctk.CTk):
                     log_callback=lambda m: debug_log(f"[Auto SEO] {m}"),
                 ) if research_tags else None
 
-                for folder in pending:
+                for clip in pending:
+                    folder = clip["folder"]
+                    data_file = folder / "data.json"
                     try:
-                        data_file = folder / "data.json"
                         with open(data_file, "r", encoding="utf-8") as f:
                             data = json.load(f)
 
@@ -2223,7 +2547,6 @@ class YTShortClipperApp(ctk.CTk):
                             yt_client, title, hook_text, model, temperature
                         )
 
-                        # Enrich tags with trending research
                         if researcher is not None:
                             trending = researcher.research(
                                 clip_title=title,
@@ -2233,7 +2556,6 @@ class YTShortClipperApp(ctk.CTk):
                                 max_tags=max_tags,
                                 use_ai=True,
                             )
-                            # Merge: AI-generated + researched trending tags (dedupe)
                             base_tags = metadata.get("tags", []) or []
                             seen = set()
                             merged = []
@@ -2259,8 +2581,8 @@ class YTShortClipperApp(ctk.CTk):
             except Exception as e:
                 debug_log(f"[Auto SEO] Error: {e}")
             finally:
-                for folder in pending:
-                    already_done.add(str(folder))
+                for clip in pending:
+                    already_done.add(str(clip["folder"]))
 
         threading.Thread(target=worker, daemon=True).start()
     

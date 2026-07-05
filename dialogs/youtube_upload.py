@@ -32,7 +32,11 @@ class YouTubeUploadDialog(ctk.CTkToplevel):
         self.set_dialog_icon()
         
         self.create_ui()
-        self.generate_seo_metadata()
+        existing = self._load_existing_seo()
+        if existing:
+            self.set_metadata(existing)
+        else:
+            self.generate_seo_metadata()
     
     def set_dialog_icon(self):
         """Set dialog icon to match main window"""
@@ -196,6 +200,23 @@ class YouTubeUploadDialog(ctk.CTkToplevel):
         color = "red" if count > 5000 else "gray"
         self.desc_count.configure(text=f"{count}/5000", text_color=color)
     
+    def _load_existing_seo(self):
+        """Load previously saved SEO from data.json, if any."""
+        try:
+            data_file = self.clip['folder'] / "data.json"
+            if data_file.exists():
+                with open(data_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if data.get('youtube_title'):
+                    return {
+                        'title': data['youtube_title'],
+                        'description': data.get('youtube_description', ''),
+                        'tags': data.get('youtube_tags', []),
+                    }
+        except Exception:
+            pass
+        return None
+
     def generate_seo_metadata(self):
         """Generate SEO-optimized title and description using GPT"""
         self.generate_btn.configure(state="disabled", text="Generating...")
