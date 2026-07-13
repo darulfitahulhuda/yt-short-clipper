@@ -51,6 +51,7 @@ def _build_core_config(app):
         "watermark_settings": app.config.get("watermark", {"enabled": False}),
         "credit_watermark_settings": app.config.get("credit_watermark", {"enabled": False}),
         "hook_style_settings": app.config.get("hook_style", {}),
+        "export_both_versions": app.config.get("export_both_versions", False),
         "face_tracking_mode": app.config.get("face_tracking_mode", "opencv"),
         "mediapipe_settings": app.config.get("mediapipe_settings", {
             "lip_activity_threshold": 0.15,
@@ -169,11 +170,15 @@ def _worker(
     try:
         log_callback(f"Clip {index}/{total}: Downloading section...")
 
+        base_progress = (index - 1) / total
+        clip_range = 1.0 / total
         video_path = core.download_video_section(
             app_ref.session_data["url"],
             highlight["start_time"],
             highlight["end_time"],
-            section_path
+            section_path,
+            base_progress=base_progress,
+            progress_range=clip_range,
         )
 
         custom_audio = highlight.get("custom_audio_path") if add_hook else None
@@ -190,11 +195,7 @@ def _worker(
             core.process_clip(video_path, highlight, index, total,
                              add_captions=add_captions, add_hook=add_hook, pre_cut=True)
 
-        try:
-            if Path(video_path).exists():
-                os.remove(video_path)
-        except Exception:
-            pass
+        # Note: section file preserved on disk (user wants original video kept)
 
         master, actual_folder = _find_clip_output(clip_folder)
         duration = highlight.get("duration_seconds", 0)

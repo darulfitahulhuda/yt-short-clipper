@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Settings UI — 3-Way Comparison</title>
+<style>
+  :root {
+    --bg: #0f0f13;
+    --surface: #1a1a24;
+    --border: #2a2a3a;
+    --text: #e4e4ec;
+    --muted: #8888a0;
+    --accent: #6366f1;
+    --accent-bg: #1e1e3a;
+    --green: #22c55e;
+    --green-bg: #0a2a14;
+    --red: #ef4444;
+    --red-bg: #2a0a0a;
+    --amber: #f59e0b;
+    --amber-bg: #2a2000;
+    --blue: #3b82f6;
+    --blue-bg: #0a1a3a;
+    --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: var(--font);
+    background: var(--bg);
+    color: var(--text);
+    padding: 20px;
+    line-height: 1.6;
+  }
+  .container { max-width: 1280px; margin: 0 auto; }
+
+  h1 { font-size: 1.5rem; font-weight: 700; margin: 1rem 0 0.25rem; }
+  h2 { font-size: 1.15rem; font-weight: 700; margin: 2rem 0 0.5rem; padding-bottom: 0.3rem; border-bottom: 1px solid var(--border); }
+  h3 { font-size: 1rem; font-weight: 600; margin: 1.25rem 0 0.5rem; color: var(--accent); }
+
+  .tag {
+    display: inline-block; font-size: 0.7rem; font-weight: 600;
+    padding: 0.15em 0.5em; border-radius: 999px; letter-spacing: 0.3px;
+  }
+  .tag-green { background: var(--green-bg); color: var(--green); }
+  .tag-red { background: var(--red-bg); color: var(--red); }
+  .tag-amber { background: var(--amber-bg); color: var(--amber); }
+  .tag-blue { background: var(--blue-bg); color: var(--blue); }
+
+  .summary-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px; margin: 0.75rem 0;
+  }
+  .summary-card {
+    padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .summary-card h4 { font-size: 0.8rem; margin-bottom: 4px; }
+  .summary-card ul { list-style: none; font-size: 0.78rem; }
+  .summary-card li { padding: 2px 0; }
+  .summary-card li::before { content: attr(data-icon); margin-right: 4px; }
+
+  table {
+    width: 100%; border-collapse: collapse; margin: 0.6rem 0;
+    font-size: 0.8rem; border-radius: 8px; overflow: hidden;
+  }
+  thead th {
+    background: var(--surface); border-bottom: 2px solid var(--accent);
+    padding: 8px 10px; text-align: left; font-weight: 600; white-space: nowrap;
+    font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted);
+  }
+  tbody td {
+    padding: 6px 10px; border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  tbody tr:hover td { background: rgba(99,102,241,0.06); }
+  tbody tr:last-child td { border-bottom: none; }
+
+  .col-desk { min-width: 130px; }
+  .col-front { min-width: 130px; }
+  .col-back { min-width: 130px; }
+
+  code {
+    font-size: 0.75rem; background: #111; padding: 0.15em 0.4em;
+    border-radius: 4px; color: #e4e4ec; word-break: break-all;
+  }
+  .hl-red { color: var(--red); font-weight: 600; }
+  .hl-amber { color: var(--amber); font-weight: 600; }
+  .hl-green { color: var(--green); font-weight: 600; }
+  .hl-accent { color: var(--accent); }
+
+  .flow pre {
+    background: #0a0a0e; padding: 14px 16px; border-radius: 8px;
+    font-size: 0.72rem; line-height: 1.35; overflow-x: auto;
+    border: 1px solid var(--border); color: #c0c0d0;
+  }
+
+  .collapse { margin: 0.6rem 0; }
+  .collapse-btn {
+    width: 100%; text-align: left; padding: 8px 12px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); cursor: pointer;
+    font-size: 0.85rem; font-weight: 600;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .collapse-btn:hover { background: #222236; }
+  .collapse-btn .arrow { transition: transform 0.2s; }
+  .collapse.open .collapse-btn .arrow { transform: rotate(90deg); }
+  .collapse-body {
+    display: none; padding: 8px 0;
+  }
+  .collapse.open .collapse-body { display: block; }
+
+  .badge-diff {
+    display: inline-block; font-size: 0.65rem; font-weight: 600;
+    padding: 0.1em 0.5em; border-radius: 999px; margin-left: 4px;
+  }
+  .badge-new { background: var(--green-bg); color: var(--green); }
+  .badge-missing { background: var(--red-bg); color: var(--red); }
+  .badge-warn { background: var(--amber-bg); color: var(--amber); }
+
+  @media (max-width: 700px) {
+    body { padding: 12px; }
+    table, thead, tbody, th, td, tr { display: block; }
+    thead { display: none; }
+    tbody td {
+      padding: 4px 8px; border-bottom: none;
+      position: relative; padding-left: 100px;
+    }
+    tbody td::before {
+      content: attr(data-label);
+      position: absolute; left: 8px; width: 90px;
+      font-weight: 600; font-size: 0.7rem; color: var(--muted);
+    }
+    tbody tr { border-bottom: 2px solid var(--border); margin-bottom: 6px; }
+    .summary-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>Settings UI — 3-Way Comparison</h1>
+<p style="color:var(--muted);font-size:0.85rem;">
+  Desktop (Tkinter) vs Frontend (React) vs Backend (Config + FFmpeg)
+</p>
+
+<!-- ============================================================ -->
+<h2>📊 Ringkasan Gap per Platform</h2>
+
+<div class="summary-grid">
+  <div class="summary-card" style="border-color:#065f4620;background:#061a10">
+    <h4 style="color:#22c55e;">✅ Frontend lebih lengkap</h4>
+    <ul>
+      <li data-icon="🆕">Caption timing offset slider</li>
+      <li data-icon="🆕">Background opacity (caption + hook)</li>
+      <li data-icon="🆕">Caption click-to-position</li>
+      <li data-icon="🆕">Text shadow + backdrop blur</li>
+      <li data-icon="🆕">TTS speed 0.25x–4.0x (desktop 0.5-2)</li>
+    </ul>
+  </div>
+  <div class="summary-card" style="border-color:#7f1d1d20;background:#1a0606">
+    <h4 style="color:#ef4444;">❌ Frontend ketinggalan</h4>
+    <ul>
+      <li data-icon="📁">Custom font path (system fonts)</li>
+      <li data-icon="🔄">Corner radius slider</li>
+      <li data-icon="🎵">Custom audio toggle per-clip</li>
+      <li data-icon="🎬">Animation rendered (Ken Burns)</li>
+      <li data-icon="🖱️">Drag langsung di preview</li>
+      <li data-icon="🔁">Reset Default button</li>
+    </ul>
+  </div>
+  <div class="summary-card" style="border-color:#713f1220;background:#1a1200">
+    <h4 style="color:#f59e0b;">⚠️ Backend blindspots</h4>
+    <ul>
+      <li data-icon="📁">Font path — <code>fontfile=</code> not used</li>
+      <li data-icon="🎬">Animation — stored but never rendered</li>
+      <li data-icon="✏️">Stroke — drawtext can't outline</li>
+      <li data-icon="🔄">Corner radius — not supported</li>
+      <li data-icon="🌑">Shadow — <code>shadowcolor=</code> available</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<h2>📝 Hook Style Feature Comparison</h2>
+
+<table>
+<thead>
+  <tr>
+    <th>Fitur</th>
+    <th class="col-desk">Desktop (Tkinter)</th>
+    <th class="col-front">Frontend (React)</th>
+    <th class="col-back">Backend (Config + FFmpeg)</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td><strong>Font Family</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> All system fonts + font_path</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Dropdown 15 web fonts</td>
+    <td data-label="Backend"><span class="tag tag-amber">⚠️</span> Stored, not used by drawtext</td>
+  </tr>
+  <tr>
+    <td><strong>Font Size</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Slider ratio 0.025–0.10</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Slider px 14–72</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>fontsize=</code> in drawtext</td>
+  </tr>
+  <tr>
+    <td><strong>Font Color</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Pick <code>#FFD700</code></td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Pick <code>#ffffff</code></td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>fontcolor=</code> in drawtext</td>
+  </tr>
+  <tr>
+    <td><strong>Position</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> <strong>Drag langsung</strong> di Canvas</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Click-to-position + XY slider</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> Config fallback + render request</td>
+  </tr>
+  <tr>
+    <td><strong>Background Box</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Toggle + color, <code>#FFFFFF</code></td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Toggle + color + <span class="hl-green">opacity</span></td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>box=1/0</code></td>
+  </tr>
+  <tr>
+    <td><strong>Bg Opacity</strong></td>
+    <td data-label="Desktop"><span class="tag tag-red">❌</span> Full opaque only</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Slider 0–100%</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>boxcolor=#hex@alpha</code></td>
+  </tr>
+  <tr>
+    <td><strong>Corner Radius</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Slider 0–80px</td>
+    <td data-label="Frontend"><span class="tag tag-red">❌</span> <strong>Tidak ada</strong></td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> drawtext no round rect</td>
+  </tr>
+  <tr>
+    <td><strong>Stroke / Outline</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> 8-dir offset trick</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Toggle + color</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> drawtext can't outline</td>
+  </tr>
+  <tr>
+    <td><strong>Animation</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> ken_burns+pop, etc</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> fade, typewriter, bounce</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> <strong>Not rendered</strong></td>
+  </tr>
+  <tr>
+    <td><strong>TTS Speed</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> 0.5x–2.0x</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> 0.25x–4.0x</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> OpenAI <code>speed=</code></td>
+  </tr>
+  <tr>
+    <td><strong>Custom Audio</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Toggle MP3 per-clip</td>
+    <td data-label="Frontend"><span class="tag tag-red">❌</span> <strong>Tidak ada</strong></td>
+    <td data-label="Backend"><span class="tag tag-amber">⚠️</span> Stored only</td>
+  </tr>
+  <tr>
+    <td><strong>Preview</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Live Canvas — drag realtime</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Click + live update</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> N/A</td>
+  </tr>
+  <tr>
+    <td><strong>Backdrop Blur</strong></td>
+    <td data-label="Desktop"><span class="tag tag-red">❌</span> Tidak ada</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> <code>backdropFilter: blur(4px)</code></td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> N/A</td>
+  </tr>
+  <tr>
+    <td><strong>Text Shadow</strong></td>
+    <td data-label="Desktop"><span class="tag tag-red">❌</span> Tidak ada</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> <code>textShadow</code></td>
+    <td data-label="Backend"><span class="tag tag-amber">⚠️</span> <code>shadowcolor=</code> available</td>
+  </tr>
+  <tr>
+    <td><strong>Reset Default</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Full reset all fields</td>
+    <td data-label="Frontend"><span class="tag tag-red">❌</span> <strong>Tidak ada</strong></td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> N/A</td>
+  </tr>
+  <tr>
+    <td><strong>Save</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> messagebox + direct config</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> API POST</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>_write_config()</code></td>
+  </tr>
+</tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2>📁 Hook Style Field Mapping — 3-Way</h2>
+
+<table>
+<thead>
+  <tr>
+    <th>Field</th>
+    <th>Desktop Key</th>
+    <th>Desktop Value</th>
+    <th>Frontend Key</th>
+    <th>Frontend Value</th>
+    <th>Backend Config Key</th>
+    <th>Used?</th>
+    <th>Notes</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td><strong>Font name</strong></td>
+    <td><code>font_name</code></td>
+    <td>System font name</td>
+    <td><code>font</code></td>
+    <td>"Inter"</td>
+    <td><code>hook_style.font</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td>Desktop save <code>font_name</code>+<code>font_path</code>; frontend name only</td>
+  </tr>
+  <tr>
+    <td><strong>Font path</strong></td>
+    <td><code>font_path</code></td>
+    <td><code>/path/to/font.ttf</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><code>hook_style.font_path</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red">Missing in frontend + not used by drawtext</td>
+  </tr>
+  <tr>
+    <td><strong>Font size</strong></td>
+    <td><code>font_size</code></td>
+    <td class="hl-amber"><strong>0.054</strong> (ratio)</td>
+    <td><code>font_size</code></td>
+    <td><strong>42</strong> (px)</td>
+    <td><code>hook_style.font_size</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-amber"><strong>⚠️ Skala beda!</strong> Desktop fraction*height, frontend px langsung</td>
+  </tr>
+  <tr>
+    <td><strong>Font color</strong></td>
+    <td><code>font_color</code></td>
+    <td><code>"#FFD700"</code></td>
+    <td><code>font_color</code></td>
+    <td><code>"#ffffff"</code></td>
+    <td><code>hook_style.font_color</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-amber"><strong>⚠️ Default beda!</strong> Desktop gold, frontend white</td>
+  </tr>
+  <tr>
+    <td><strong>Bg enabled</strong></td>
+    <td><code>bg_enabled</code></td>
+    <td><code>True</code></td>
+    <td><code>bg_enabled</code></td>
+    <td><code>True</code></td>
+    <td><code>hook_style.bg_enabled</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><strong>Bg color</strong></td>
+    <td><code>bg_color</code></td>
+    <td><code>"#FFFFFF"</code></td>
+    <td><code>bg_color</code></td>
+    <td><code>"#000000"</code></td>
+    <td><code>hook_style.bg_color</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-amber"><strong>⚠️ Default beda!</strong> Desktop white, frontend black</td>
+  </tr>
+  <tr>
+    <td><strong>Bg opacity</strong></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><code>bg_opacity</code></td>
+    <td><code>0.55</code></td>
+    <td><code>hook_style.bg_opacity</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-green">Frontend-only feature ✅</td>
+  </tr>
+  <tr>
+    <td><strong>Corner radius</strong></td>
+    <td><code>corner_radius</code></td>
+    <td>0–80px</td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><code>hook_style.corner_radius</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red">Desktop only — drawtext can't render</td>
+  </tr>
+  <tr>
+    <td><strong>Stroke enabled</strong></td>
+    <td><code>stroke_enabled</code></td>
+    <td><code>False</code></td>
+    <td><code>stroke_enabled</code></td>
+    <td><code>False</code></td>
+    <td><code>hook_style.stroke_enabled</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td>Saved but backend skip (drawtext limit)</td>
+  </tr>
+  <tr>
+    <td><strong>Stroke color</strong></td>
+    <td><code>stroke_color</code></td>
+    <td><code>"#000000"</code></td>
+    <td><code>stroke_color</code></td>
+    <td><code>"#000000"</code></td>
+    <td><code>hook_style.stroke_color</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><strong>Position X</strong></td>
+    <td><code>position_x</code></td>
+    <td><strong>0.5</strong> (0–1)</td>
+    <td><code>position_x</code></td>
+    <td><strong>0.5</strong> (0–1)</td>
+    <td><code>hook_style.position_x</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-green">Skala sama ✅</td>
+  </tr>
+  <tr>
+    <td><strong>Position Y</strong></td>
+    <td><code>position_y</code></td>
+    <td><strong>0.333</strong> (0–1)</td>
+    <td><code>position_y</code></td>
+    <td><strong>0.15</strong> (0–1)</td>
+    <td><code>hook_style.position_y</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td class="hl-amber"><strong>⚠️ Default beda!</strong> Desktop 33%, frontend 15%</td>
+  </tr>
+  <tr>
+    <td><strong>Animation</strong></td>
+    <td><code>animation</code></td>
+    <td><code>"ken_burns+pop"</code></td>
+    <td><code>animation</code></td>
+    <td><code>"fade"</code></td>
+    <td><code>hook_style.animation</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red"><strong>Not rendered</strong> — stored only</td>
+  </tr>
+  <tr>
+    <td><strong>TTS Speed</strong></td>
+    <td><code>tts_speed</code></td>
+    <td>1.0 (0.5–2.0)</td>
+    <td><code>tts_speed</code></td>
+    <td>1.0 (0.25–4.0)</td>
+    <td><code>hook_style.tts_speed</code></td>
+    <td><span class="tag tag-green">✅</span></td>
+    <td>Desktop range 0.5–2, frontend 0.25–4</td>
+  </tr>
+  <tr>
+    <td><strong>Custom audio</strong></td>
+    <td><code>custom_audio_enabled</code></td>
+    <td><code>True</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><code>hook_style.custom_audio_enabled</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red">Desktop only — not stored by frontend</td>
+  </tr>
+</tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2>🔧 Render Pipeline — Backend Changes</h2>
+
+<table>
+<thead>
+  <tr>
+    <th>Parameter</th>
+    <th>Before (Hardcode)</th>
+    <th>After (Config-Driven)</th>
+    <th>Masih Kurang</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td><code>fontsize</code></td>
+    <td><code>42</code></td>
+    <td><code>hook_style.font_size</code> (clamp 14–120)</td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>fontcolor</code></td>
+    <td><code>white</code></td>
+    <td><code>hook_style.font_color</code></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>box</code></td>
+    <td><code>box=1</code></td>
+    <td><code>hook_style.bg_enabled</code></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>boxcolor</code></td>
+    <td><code>black@0.55</code></td>
+    <td><code>hook_style.bg_color</code> + <code>bg_opacity</code></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>x position</code></td>
+    <td><code>(w-text_w)/2</code></td>
+    <td><code>(w-text_w) * pos/100</code></td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>y position</code></td>
+    <td><code>h * req/100</code></td>
+    <td>Render request → config fallback</td>
+    <td>—</td>
+  </tr>
+  <tr>
+    <td><code>shadowcolor</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-amber">Available via drawtext, not wired</td>
+  </tr>
+  <tr>
+    <td><code>corner radius</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red">drawtext no rounded rect</td>
+  </tr>
+  <tr>
+    <td><code>stroke/outline</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-amber"><code>bordemode=rectangle</code> only</td>
+  </tr>
+  <tr>
+    <td><code>animation</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-red">multi-step complex FFmpeg needed</td>
+  </tr>
+  <tr>
+    <td><code>fontfile</code></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td><span class="tag tag-red">❌</span></td>
+    <td class="hl-amber"><code>fontfile=</code> param available</td>
+  </tr>
+</tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2>📝 Caption Style Feature Comparison</h2>
+
+<table>
+<thead>
+  <tr>
+    <th>Fitur</th>
+    <th>Desktop (Tkinter)</th>
+    <th>Frontend (React)</th>
+    <th>Backend (FFmpeg)</th>
+  </tr>
+</thead>
+<tbody>
+  <tr>
+    <td><strong>Template/Preset</strong></td>
+    <td data-label="Desktop">Dropdown — MrBeast, CapCut dll</td>
+    <td data-label="Frontend">Dropdown — Custom, MrBeast, CapCut, Minimal, Neon Glow</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> Styling in .ass</td>
+  </tr>
+  <tr>
+    <td><strong>Font Family</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> System fonts + bundled</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> 15 web fonts</td>
+    <td data-label="Backend"><span class="tag tag-amber">⚠️</span> <code>fontname=</code> in ASS</td>
+  </tr>
+  <tr>
+    <td><strong>Font Size</strong></td>
+    <td data-label="Desktop">Fixed per template (22–26px)</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Slider 12–48px</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> ASS scaler</td>
+  </tr>
+  <tr>
+    <td><strong>Text Color</strong></td>
+    <td data-label="Desktop">Dari template</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Color picker</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> ASS primary colour</td>
+  </tr>
+  <tr>
+    <td><strong>Animation</strong></td>
+    <td data-label="Desktop">Built-in per template</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Dropdown: fade, typewriter, highlight</td>
+    <td data-label="Backend"><span class="tag tag-amber">⚠️</span> Via ASS event timing</td>
+  </tr>
+  <tr>
+    <td><strong>Chunk Size</strong></td>
+    <td data-label="Desktop">Slider 1–8</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Slider 1–8</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> ASS lookahead</td>
+  </tr>
+  <tr>
+    <td><strong>Timing Offset</strong></td>
+    <td data-label="Desktop"><span class="tag tag-red">❌</span></td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Slider -1.0 to 1.0s</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> ASS shift</td>
+  </tr>
+  <tr>
+    <td><strong>Background / Box</strong></td>
+    <td data-label="Desktop">Dari template</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Color picker + opacity</td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> ASS backcolour</td>
+  </tr>
+  <tr>
+    <td><strong>Caption Position</strong></td>
+    <td data-label="Desktop"><span class="tag tag-red">❌</span> Fixed bottom</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> <strong>Click-to-position</strong></td>
+    <td data-label="Backend"><span class="tag tag-green">✅</span> <code>{\an2\pos(540,1650)}</code></td>
+  </tr>
+  <tr>
+    <td><strong>Preview</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Animated Canvas</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Animated + dots</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> N/A</td>
+  </tr>
+  <tr>
+    <td><strong>Reset Default</strong></td>
+    <td data-label="Desktop"><span class="tag tag-green">✅</span> Button</td>
+    <td data-label="Frontend"><span class="tag tag-green">✅</span> Button (MrBeast)</td>
+    <td data-label="Backend"><span class="tag tag-red">❌</span> N/A</td>
+  </tr>
+  <tr>
+    <td><strong>Save</strong></td>
+    <td data-label="Desktop">messagebox</td>
+    <td data-label="Frontend">API POST</td>
+    <td data-label="Backend"><code>_write_config()</code></td>
+  </tr>
+</tbody>
+</table>
+
+<!-- ============================================================ -->
+<h2>🗺️ Flow Diagram</h2>
+
+<div class="flow">
+<pre>
+┌─────────────────────┐     ┌─────────────────────┐
+│ CaptionStyleSettings│     │ HookStyleSettings    │
+│ (React)             │     │ (React)              │
+├─────────────────────┤     ├─────────────────────┤
+│ template            │     │ font                 │
+│ font                │     │ font_size            │
+│ font_size           │     │ font_color           │
+│ color               │     │ bg_enabled           │
+│ background_color    │     │ bg_color             │
+│ background_opacity  │     │ bg_opacity           │
+│ animation           │     │ stroke_enabled       │
+│ chunk_size          │     │ stroke_color         │
+│ timing_offset       │     │ position_x/y         │
+│ position_x/y        │     │ animation            │
+└────────┬────────────┘     │ tts_speed            │
+         │                  └────────┬─────────────┘
+         │  onSave({...})            │
+         └─────────────┬─────────────┘
+                       ▼
+         ┌─────────────────────────┐
+         │  SettingsPage.jsx       │
+         │  handleSave(key, data)  │
+         └────────┬────────────────┘
+                  │ api.saveSettings({ [key]: data })
+                  ▼
+         ┌─────────────────────────┐
+         │  api.js                 │
+         │  POST /api/settings/save│
+         │  Body: {settings: {...}}│
+         └────────┬────────────────┘
+                  ▼
+         ┌─────────────────────────┐
+         │  backend/main.py        │
+         │  save_settings()        │
+         │  _read_config() → merge │
+         │  → _write_config()      │
+         └────────┬────────────────┘
+                  ▼
+         ┌─────────────────────────┐
+         │  config.json            │
+         │  caption_style: {...}   │
+         │  hook_style: {...}      │
+         └─────────────────────────┘
+
+              ═══ RENDER TIME ═══
+
+         ┌─────────────────────────┐
+         │ VideoStudioEditor.jsx   │
+         │ POST /render            │
+         │ hook_position_x: 50     │
+         │ hook_position_y: 15     │
+         └────────┬────────────────┘
+                  ▼
+         ┌─────────────────────────┐
+         │ _build_trim_render_     │
+         │ pipeline()              │
+         │                         │
+         │ hs = _read_config()     │
+         │      .get("hook_style") │
+         │                         │
+         │ drawtext filter:        │
+         │  fontsize=hs.font_size  │
+         │  fontcolor=hs.font_color│
+         │  box=hs.bg_enabled      │
+         │  boxcolor=hs.bg_color   │
+         │   @hs.bg_opacity        │
+         │  x=(w-text_w)*px/100    │
+         │  y=h*py/100             │
+         └────────┬────────────────┘
+                  ▼
+         ┌─────────────────────────┐
+         │  FFmpeg filter graph    │
+         │  trim → crop → drawtext │
+         │  → captions (ASS/SRT)   │
+         └─────────────────────────┘
+</pre>
+</div>
+
+<!-- ============================================================ -->
+<h2>📂 File Locations</h2>
+
+<table>
+<thead>
+  <tr><th>File</th><th>Path</th></tr>
+</thead>
+<tbody>
+  <tr><td>Desktop caption settings</td><td><code>pages/settings/caption_style_settings.py</code></td></tr>
+  <tr><td>Desktop hook settings</td><td><code>pages/settings/hook_style_settings.py</code></td></tr>
+  <tr><td>Caption templates</td><td><code>caption_templates.py</code></td></tr>
+  <tr><td>Frontend caption settings</td><td><code>web/src/components/settings/CaptionStyleSettings.jsx</code></td></tr>
+  <tr><td>Frontend hook settings</td><td><code>web/src/components/settings/HookStyleSettings.jsx</code></td></tr>
+  <tr><td>Config manager</td><td><code>config/config_manager.py</code></td></tr>
+  <tr><td>Frontend API</td><td><code>web/src/services/api.js</code></td></tr>
+  <tr><td>Backend settings handler</td><td><code>backend/main.py</code> lines 806-835</td></tr>
+  <tr><td>Backend render pipeline</td><td><code>backend/main.py</code> lines 2981-3161+</td></tr>
+  <tr><td>Backend hook_style defaults</td><td><code>config/config_manager.py</code> lines 101-131</td></tr>
+  <tr><td>Backend TTS speed usage</td><td><code>clipper_core.py</code> lines 544-556</td></tr>
+  <tr><td>VideoStudioEditor</td><td><code>web/src/components/VideoStudioEditor.jsx</code></td></tr>
+</tbody>
+</table>
+
+</div>
+</body>
+</html>

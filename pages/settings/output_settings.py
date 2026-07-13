@@ -47,6 +47,22 @@ class OutputSettingsSubPage(BaseSettingsSubPage):
         ctk.CTkButton(folder_frame, text="📂 Open Output Folder", height=36, fg_color="gray",
             command=self.open_output_folder).pack(fill="x", pady=(10, 0))
         
+        # Export Options Section
+        export_section = self.create_section("Export Options")
+        
+        export_frame = ctk.CTkFrame(export_section, fg_color="transparent")
+        export_frame.pack(fill="x", padx=15, pady=(0, 12))
+        
+        self.export_both_var = ctk.BooleanVar(value=False)
+        export_switch = ctk.CTkSwitch(export_frame, text="Export both versions (master.mp4 + master_hooked.mp4)", 
+            variable=self.export_both_var,
+            font=ctk.CTkFont(size=12))
+        export_switch.pack(anchor="w", pady=(0, 5))
+        
+        ctk.CTkLabel(export_frame, 
+            text="When enabled and Hook is on, produces master.mp4 (no hook) and master_hooked.mp4 in one pass",
+            font=ctk.CTkFont(size=11), text_color="gray").pack(anchor="w")
+        
         # Face Tracking Mode Section
         tracking_section = self.create_section("Face Tracking Mode")
         
@@ -131,6 +147,10 @@ class OutputSettingsSubPage(BaseSettingsSubPage):
         output_dir = config_dict.get("output_dir", str(self.output_dir))
         self.output_var.set(output_dir)
         
+        # Export both versions
+        export_both = config_dict.get("export_both_versions", False)
+        self.export_both_var.set(export_both)
+        
         # Face tracking mode
         face_tracking = config_dict.get("face_tracking_mode", "opencv")
         self.face_tracking_var.set(face_tracking)
@@ -158,6 +178,7 @@ class OutputSettingsSubPage(BaseSettingsSubPage):
         
         # Update config
         config_dict["output_dir"] = output_dir
+        config_dict["export_both_versions"] = self.export_both_var.get()
         config_dict["face_tracking_mode"] = self.face_tracking_var.get()
         
         if self.on_save_callback:

@@ -308,6 +308,10 @@ class ClippingPage(ctk.CTkFrame):
         if clip_title:
             self.current_clip_label.configure(text=f"Processing: {clip_title[:50]}")
     
+    def set_progress_value(self, value: float):
+        """Set progress bar to a raw float (0.0-1.0)"""
+        self.progress_bar.set(value)
+
     def update_status(self, msg: str):
         """Update status label"""
         self.status_label.configure(text=msg)

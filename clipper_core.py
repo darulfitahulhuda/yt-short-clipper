@@ -82,6 +82,18 @@ def _hex_to_rgb(hex_color: str):
         return (255, 255, 255)
 
 
+def _hex_to_ass_color(hex_color: str, alpha: float = 0.8) -> str:
+    """Convert #RRGGBB to ASS &HAABBGGRR format (alpha 0-255)."""
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if len(h) != 6:
+        return "&H80FFFFFF&"
+    r, g, b = h[0:2], h[2:4], h[4:6]
+    a = max(0, min(255, int(alpha * 255)))
+    return f"&H{a:02X}{b}{g}{r}&"
+
+
 class AutoClipperCore:
     """Core processing logic for Auto Clipper"""
     
@@ -98,6 +110,8 @@ class AutoClipperCore:
         watermark_settings: dict = None,
         credit_watermark_settings: dict = None,
         hook_style_settings: dict = None,
+        caption_style_settings: dict = None,
+        export_both_versions: bool = False,
         face_tracking_mode: str = "opencv",
         mediapipe_settings: dict = None,
         ai_providers: dict = None,
@@ -179,6 +193,8 @@ class AutoClipperCore:
         self.watermark_settings = watermark_settings or {"enabled": False}
         self.credit_watermark_settings = credit_watermark_settings or {"enabled": False}
         self.hook_style_settings = hook_style_settings or {}
+        self.caption_style_settings = caption_style_settings or {}
+        self.export_both_versions = export_both_versions
         self.channel_name = ""  # Will be set after download
         self.face_tracking_mode = face_tracking_mode
         self.mediapipe_settings = mediapipe_settings or {
@@ -225,7 +241,11 @@ class AutoClipperCore:
         self.token_usage_by_model = {}
         
         # Caption template (Content-Quality Feature #8) — set via _apply_advanced_tools
-        self.caption_template_name = "capcut"
+        # Override from frontend caption_style_settings if present
+        self.caption_template_name = (
+            self.caption_style_settings.get("template")
+            or "capcut"
+        )
         self.caption_chunk_size = None
         self.caption_font_override = "auto"
         
@@ -686,7 +706,7 @@ Setiap object HARUS memiliki field berikut secara berurutan:
 4. "title" (string) → Maks 60 karakter, padat & click-worthy.
 5. "description" (string) → Maks 150 karakter, jelaskan kenapa viral.
 6. "virality_score" (integer) → 1–10 (HARUS ANGKA, BUKAN STRING. Nilai dengan rasional, jangan berikan skor tinggi untuk semua klip).
-7. "hook_text" (string) → MAKSIMAL 80 KARAKTER (1-2 kalimat pendek). Bahasa casual, WAJIB menyebut NAMA ORANG yang berbicara.
+7. "hook_text" (string) → MAKSIMAL 60 KARAKTER (1-2 kalimat pendek). Bahasa casual, WAJIB menyebut NAMA ORANG yang berbicara.
 
 DILARANG menambah field lain di luar 7 list ini.
 
@@ -728,7 +748,7 @@ KONTEN
 Transcript:
 {transcript}"""
     
-    def process(self, url: str, num_clips: int = 5, add_captions: bool = True, add_hook: bool = True):
+    def process(self, url: str, num_clips: int = 10, add_captions: bool = True, add_hook: bool = True):
         """Main processing pipeline"""
         
         # Step 1: Download video
@@ -833,7 +853,8 @@ Transcript:
             'format': format_selector,
             'format_sort': ['res', 'br'],
             'merge_output_format': 'mp4',
-            'outtmpl': str(self.temp_dir / 'source.%(ext)s'),
+            'outtmpl': str(self.temp_dir / '%(title)s.%(ext)s'),
+            'restrictfilenames': True,
             'progress_hooks': [progress_hook],
             'quiet': True,
             'no_warnings': False,
@@ -976,19 +997,26 @@ Transcript:
             else:
                 raise Exception(f"Download failed!\n\n{last_error}")
         
-        video_path = self.temp_dir / "source.mp4"
-        srt_path = self.temp_dir / f"source.{self.subtitle_language}.srt"
+        # Find downloaded video file (uses original title as filename)
+        video_files = sorted(self.temp_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not video_files:
+            video_files = sorted(
+                [f for f in self.temp_dir.iterdir() if f.suffix in ('.mp4', '.mkv', '.webm')],
+                key=lambda p: p.stat().st_mtime, reverse=True
+            )
+        if not video_files:
+            raise Exception("Downloaded video file not found!")
+        video_path = video_files[0]
+        self.log(f"  Video saved as: {video_path.name}")
         
-        if not srt_path.exists():
-            # Check if any subtitle was downloaded (fallback to other languages)
-            available_subs = list(self.temp_dir.glob("source.*.srt"))
-            if available_subs:
-                srt_path = available_subs[0]
-                detected_lang = srt_path.stem.split('.')[-1]
-                self.log(f"  ⚠ {self.subtitle_language} subtitle not found, using {detected_lang} instead")
-            else:
-                srt_path = None
-                self.log(f"  ✗ No subtitle found for language: {self.subtitle_language}")
+        # Find subtitle file (any .srt in temp_dir)
+        srt_path = None
+        available_subs = list(self.temp_dir.glob("*.srt"))
+        if available_subs:
+            srt_path = available_subs[0]
+            self.log(f"  Subtitle saved as: {srt_path.name}")
+        else:
+            self.log(f"  ✗ No subtitle found for language: {self.subtitle_language}")
         
         return str(video_path), str(srt_path) if srt_path else None, video_info
     
@@ -1025,7 +1053,7 @@ Transcript:
             if help_result.returncode == 0:
                 help_text = help_result.stdout
                 if "--no-impersonate" in help_text:
-                    base_args.append("--no-impersonate")
+                    pass  # impersonation now REQUIRED by YouTube (2026) — was blocking 403
         except Exception:
             pass
         
@@ -1104,7 +1132,8 @@ Transcript:
             cmd.extend([
                 "--merge-output-format", "mp4",
                 "--newline",
-                "-o", str(self.temp_dir / "source.%(ext)s"),
+                "--restrict-filenames",
+                "-o", str(self.temp_dir / "%(title)s.%(ext)s"),
                 url
             ])
             
@@ -1225,19 +1254,26 @@ Transcript:
             else:
                 raise Exception(f"Download failed after trying all methods!\n\nLast error:\n{last_error}")
         
-        video_path = self.temp_dir / "source.mp4"
-        srt_path = self.temp_dir / f"source.{self.subtitle_language}.srt"
+        # Find downloaded video file (uses original title as filename)
+        video_files = sorted(self.temp_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not video_files:
+            video_files = sorted(
+                [f for f in self.temp_dir.iterdir() if f.suffix in ('.mp4', '.mkv', '.webm')],
+                key=lambda p: p.stat().st_mtime, reverse=True
+            )
+        if not video_files:
+            raise Exception("Downloaded video file not found!")
+        video_path = video_files[0]
+        self.log(f"  Video saved as: {video_path.name}")
         
-        if not srt_path.exists():
-            # Check if any subtitle was downloaded (fallback to other languages)
-            available_subs = list(self.temp_dir.glob("source.*.srt"))
-            if available_subs:
-                srt_path = available_subs[0]
-                detected_lang = srt_path.stem.split('.')[-1]
-                self.log(f"  ⚠ {self.subtitle_language} subtitle not found, using {detected_lang} instead")
-            else:
-                srt_path = None
-                self.log(f"  ✗ No subtitle found for language: {self.subtitle_language}")
+        # Find subtitle file (any .srt in temp_dir)
+        srt_path = None
+        available_subs = list(self.temp_dir.glob("*.srt"))
+        if available_subs:
+            srt_path = available_subs[0]
+            self.log(f"  Subtitle saved as: {srt_path.name}")
+        else:
+            self.log(f"  ✗ No subtitle found for language: {self.subtitle_language}")
         
         return str(video_path), str(srt_path) if srt_path else None, video_info
 
@@ -1449,15 +1485,16 @@ Transcript:
                 if help_result.returncode == 0:
                     help_text = help_result.stdout
                     
-                    # Add remote-components if supported AND Deno is available
-                    if "--remote-components" in help_text and deno_path:
-                        cmd.extend(["--remote-components", "ejs:github"])
-                        debug_log("Added --remote-components ejs:github")
+                    # remote-components only needed for video download, not subtitle info
+                    # (skip to prevent timeout on GitHub fetch)
+                    # if "--remote-components" in help_text and deno_path:
+                    #     cmd.extend(["--remote-components", "ejs:github"])
+                    #     debug_log("Added --remote-components ejs:github")
                     
-                    # Add no-impersonate if supported
+                    # impersonation now REQUIRED by YouTube (2026) — was blocking 403
                     if "--no-impersonate" in help_text:
-                        cmd.append("--no-impersonate")
-                        debug_log("Added --no-impersonate flag")
+                        pass
+                        debug_log("Skipping --no-impersonate — impersonation now required")
             except Exception as e:
                 debug_log(f"Error checking yt-dlp features: {e}")
             
@@ -1473,7 +1510,7 @@ Transcript:
                 text=True,
                 creationflags=SUBPROCESS_FLAGS,
                 env=env,  # Use modified environment with Deno path
-                timeout=30  # Add timeout to prevent hanging
+                timeout=60  # Timeout increased for large format data
             )
             
             if result.returncode != 0:
@@ -1793,7 +1830,8 @@ Transcript:
             self.log(f"  Warning: could not probe duration: {e}")
             return 0.0
 
-    def download_video_section(self, url: str, start_time: str, end_time: str, output_path: str) -> str:
+    def download_video_section(self, url: str, start_time: str, end_time: str, output_path: str,
+                                base_progress: float = 0.0, progress_range: float = 1.0) -> str:
         """Download a specific section of a video using yt-dlp --download-sections.
         
         Downloads with retry + duration verification so a network-interrupted
@@ -1804,6 +1842,8 @@ Transcript:
             start_time: Start timestamp (HH:MM:SS,mmm or HH:MM:SS.mmm)
             end_time: End timestamp (HH:MM:SS,mmm or HH:MM:SS.mmm)
             output_path: Path to save the downloaded section
+            base_progress: Overall progress value at start of this section download
+            progress_range: How much overall progress this section download spans
             
         Returns:
             str: Path to downloaded video file
@@ -1820,9 +1860,11 @@ Transcript:
         for attempt in (1, 2):
             try:
                 if use_module:
-                    path = self._download_section_module(url, start_clean, end_clean, output_path)
+                    path = self._download_section_module(url, start_clean, end_clean, output_path,
+                                                         base_progress=base_progress, progress_range=progress_range)
                 else:
-                    path = self._download_section_subprocess(url, start_clean, end_clean, output_path)
+                    path = self._download_section_subprocess(url, start_clean, end_clean, output_path,
+                                                             base_progress=base_progress, progress_range=progress_range)
             except Exception as e:
                 last_error = e
                 self.log(f"  ✗ Attempt {attempt}/2 failed: {str(e)[:150]}")
@@ -1856,7 +1898,8 @@ Transcript:
 
         raise last_error if last_error else Exception("Failed to download video section")
     
-    def _download_section_module(self, url: str, start_time: str, end_time: str, output_path: str) -> str:
+    def _download_section_module(self, url: str, start_time: str, end_time: str, output_path: str,
+                                  base_progress: float = 0.0, progress_range: float = 1.0) -> str:
         """Download video section using yt-dlp Python module"""
         self.log(f"  Downloading section {start_time} → {end_time}...")
         
@@ -1883,9 +1926,11 @@ Transcript:
                 match = re.search(r'(\d+\.?\d*)%', percent_str)
                 if match:
                     percent = float(match.group(1))
-                    self.set_progress(f"Downloading video section... {percent:.1f}%", percent / 100.0)
+                    overall = base_progress + progress_range * percent / 100.0
+                    self.set_progress(f"Downloading video section... {percent:.1f}%", overall)
             elif d['status'] == 'finished':
-                self.log("  Section download finished, processing...")
+                overall = base_progress + progress_range * 1.0
+                self.set_progress(f"Download finished, processing...", overall)
         
         # Format selector
         format_selector = "bestvideo[height>=720][height<=2160]+bestaudio/best[height>=720][height<=2160]/bestvideo+bestaudio/best"
@@ -1965,7 +2010,8 @@ Transcript:
         
         raise Exception(f"Downloaded section file not found at: {output_path}")
     
-    def _download_section_subprocess(self, url: str, start_time: str, end_time: str, output_path: str) -> str:
+    def _download_section_subprocess(self, url: str, start_time: str, end_time: str, output_path: str,
+                                      base_progress: float = 0.0, progress_range: float = 1.0) -> str:
         """Download video section using yt-dlp subprocess (fallback)"""
         self.log(f"  Downloading section {start_time} → {end_time}...")
         
@@ -2024,7 +2070,8 @@ Transcript:
                 match = re.search(r'(\d+\.?\d*)%', line)
                 if match:
                     percent = float(match.group(1))
-                    self.set_progress(f"Downloading video section... {percent:.0f}%", percent / 100.0)
+                    overall = base_progress + progress_range * percent / 100.0
+                    self.set_progress(f"Downloading video section... {percent:.0f}%", overall)
         
         if process.returncode != 0:
             stderr_output = process.stderr.read() if process.stderr else ""
@@ -2651,9 +2698,9 @@ Transcript:
         
         return valid[:num_clips]
     
-    def process_clip(self, video_path: str, highlight: dict, index: int, total_clips: int = 1, add_captions: bool = True, add_hook: bool = True, pre_cut: bool = False, custom_audio_path: str = None):
+    def process_clip(self, video_path: str, highlight: dict, index: int, total_clips: int = 1, add_captions: bool = True, add_hook: bool = True, pre_cut: bool = False, custom_audio_path: str = None, transcript_data: list = None, pan_segments: list = None):
         """Process a single clip: cut, portrait, hook (optional), captions (optional)
-        
+
         Args:
             video_path: Path to source video (full video or pre-cut section)
             highlight: Highlight dict with metadata
@@ -2664,6 +2711,10 @@ Transcript:
             pre_cut: Whether video is already pre-cut
             custom_audio_path: Optional path to custom MP3 to use instead of TTS
             pre_cut: If True, video_path is already a pre-cut section (skip cutting step)
+            transcript_data: Optional pre-computed word-level transcript
+                             [{"start": float, "end": float, "text": str}, ...]
+            pan_segments: Optional pre-computed crop positions
+                          [{"start": float, "end": float, "posX": float}, ...]
         """
         
         # Check cancel before starting
@@ -2682,10 +2733,15 @@ Transcript:
         
         self.log(f"\n[Clip {index}] {highlight['title']}")
         
+        # export_both_versions: skip hook in pipeline, apply to master.mp4 after
+        _export_both = add_hook and self.export_both_versions
+        _add_hook = add_hook and not _export_both
+        self.log(f"[DEBUG] export_both_versions={self.export_both_versions} add_hook={add_hook} _export_both={_export_both} _add_hook={_add_hook}")
+        
         # Calculate total steps based on options
         total_steps = 1  # Re-encode/Cut is always 1 step
         total_steps += 1  # Portrait conversion always
-        if add_hook:
+        if _add_hook:
             total_steps += 1
         if add_captions:
             total_steps += 1
@@ -2771,10 +2827,18 @@ Transcript:
         # Pass highlight so the portrait pass can build a keyword-zoom timeline
         # from the session SRT (None when the feature is disabled).
         zoom_highlight = highlight if self.keyword_zoom_settings.get("enabled") else None
-        self.convert_to_portrait_with_progress(str(landscape_file), str(portrait_file), 
+        speaker_segments = self.convert_to_portrait_with_progress(
+            str(landscape_file), str(portrait_file),
             lambda p: clip_progress("Converting to portrait...", current_step, p),
-            zoom_highlight=zoom_highlight)
-        self.log("  ✓ Portrait conversion")
+            zoom_highlight=zoom_highlight,
+            pan_segments=pan_segments)
+        # Stash speaker_segments on the highlight dict so process_selected_highlights
+        # can persist them into session_data.json for render reuse.
+        if speaker_segments:
+            highlight["speaker_segments"] = speaker_segments
+            self.log(f"  ✓ Portrait conversion ({len(speaker_segments)} speaker segments)")
+        else:
+            self.log("  ✓ Portrait conversion")
         current_step += 1
         
         # Track which file is the current output
@@ -2782,7 +2846,7 @@ Transcript:
         hook_duration = 0
         
         # Step 3: Add hook (optional)
-        if add_hook:
+        if _add_hook:
             if self.is_cancelled():
                 return
             clip_progress("Adding hook...", current_step, 0)
@@ -2802,21 +2866,25 @@ Transcript:
                 self.log(f"     ⚠ Continuing without hook. Fix Hook Maker settings in Settings → AI API Settings → Hook Maker.")
                 self.set_progress(f"⚠ Hook TTS failed: {hook_err}", 0)
                 hook_duration = 0
+                _add_hook = False
                 add_hook = False
             
-            if add_hook:
+            if _add_hook:
                 # Verify hooked file was created
                 if not hooked_file.exists():
                     self.log("  ⚠ Hook skipped — hooked video file was not created.")
                     hook_duration = 0
+                    _add_hook = False
                     add_hook = False
                 else:
                     self.log(f"  ✓ Added hook ({hook_duration:.1f}s)")
                     current_output = hooked_file
                     current_step += 1
             
-            if not add_hook:
+            if not _add_hook:
                 self.log("  ⊘ Skipped hook (TTS unavailable)")
+        elif _export_both:
+            self.log("  ⊘ Hook delayed — will apply to master.mp4 after pipeline")
         else:
             self.log("  ⊘ Skipped hook (disabled)")
         
@@ -2844,7 +2912,8 @@ Transcript:
                 if self.watermark_settings.get("enabled"):
                     temp_captioned = clip_dir / "temp_captioned.mp4"
                     self.add_captions_api_with_progress(str(current_output), str(temp_captioned), audio_source, hook_duration,
-                        lambda p: clip_progress("Adding captions...", current_step, p))
+                        lambda p: clip_progress("Adding captions...", current_step, p),
+                        pre_transcript=transcript_data)
                     
                     if not temp_captioned.exists():
                         raise Exception(f"Failed to create captioned video: {temp_captioned}")
@@ -2853,10 +2922,13 @@ Transcript:
                 else:
                     # No watermark, captions go directly to final
                     self.add_captions_api_with_progress(str(current_output), str(final_file), audio_source, hook_duration,
-                        lambda p: clip_progress("Adding captions...", current_step, p))
+                        lambda p: clip_progress("Adding captions...", current_step, p),
+                        pre_transcript=transcript_data)
                     
                     if not final_file.exists():
                         raise Exception(f"Failed to create final video: {final_file}")
+                    
+                    current_output = final_file
                 
                 self.log("  ✓ Added captions")
                 current_step += 1
@@ -2934,6 +3006,26 @@ Transcript:
             except Exception as e:
                 self.log(f"  Warning: Could not delete temp_before_credit.mp4: {e}")
         
+        # Step 7 (post-pipeline): If export_both, apply hook to master.mp4
+        if _export_both:
+            if self.is_cancelled():
+                return
+            total_steps += 1
+            clip_progress("Adding hook to master_hooked.mp4...", current_step, 0)
+            hook_text = highlight.get("hook_text", highlight["title"])
+            hooked_final = clip_dir / "master_hooked.mp4"
+            try:
+                self.add_hook_with_progress(str(final_file), hook_text, str(hooked_final),
+                    lambda p: clip_progress("Adding hook to master_hooked.mp4...", current_step, p),
+                    audio_path=custom_audio_path)
+                if hooked_final.exists():
+                    self.log(f"  ✓ Exported both versions: master.mp4 + master_hooked.mp4")
+                    current_step += 1
+                else:
+                    self.log("  ⚠ Hook export failed — master_hooked.mp4 not created")
+            except Exception as hook_err:
+                self.log(f"  ⚠ Hook export failed: {hook_err}")
+        
         # Mark complete
         clip_progress("Done", total_steps, 0)
         
@@ -2950,7 +3042,7 @@ Transcript:
         except Exception as e:
             self.log(f"  Warning: Could not delete {portrait_file.name}: {e}")
         
-        if add_hook:
+        if _add_hook:
             try:
                 hooked_file = clip_dir / "temp_hooked.mp4"
                 if hooked_file.exists():
@@ -2958,17 +3050,34 @@ Transcript:
             except Exception as e:
                 self.log(f"  Warning: Could not delete temp_hooked.mp4: {e}")
         
+        # Validate required fields
+        required = {"title": str, "start_time": str, "end_time": str, "duration_seconds": (int, float)}
+        missing = [k for k, t in required.items() if not isinstance(highlight.get(k), t)]
+        if missing:
+            self.log(f"  ⚠ Missing required fields in highlight: {missing}")
+            self.log(f"     Highlight data: { {k: highlight.get(k) for k in ('title','start_time','end_time','duration_seconds','hook_text')} }")
+            duration = highlight.get("duration_seconds", 0)
+            title = highlight.get("title", "Untitled")
+            start_time = highlight.get("start_time", "00:00:00")
+            end_time = highlight.get("end_time", "00:00:10")
+        else:
+            duration = highlight["duration_seconds"]
+            title = highlight["title"]
+            start_time = highlight["start_time"]
+            end_time = highlight["end_time"]
+
         # Save metadata
         metadata = {
-            "title": highlight["title"],
-            "hook_text": highlight.get("hook_text", highlight["title"]),
-            "start_time": highlight["start_time"],
-            "end_time": highlight["end_time"],
-            "duration_seconds": highlight["duration_seconds"],
+            "title": title,
+            "hook_text": highlight.get("hook_text", title),
+            "start_time": start_time,
+            "end_time": end_time,
+            "duration_seconds": duration,
             "has_hook": add_hook,
             "has_captions": add_captions,
             "has_watermark": self.watermark_settings.get("enabled", False),
             "has_credit": credit_applied,
+            "has_hook_export": _export_both,
             "channel_name": self.channel_name,
         }
         
@@ -3123,15 +3232,47 @@ Transcript:
         return final if final else stabilized
     
     def _init_mediapipe(self):
-        """Initialize MediaPipe Face Mesh (lazy loading)"""
+        """Initialize MediaPipe FaceLandmarker (lazy loading, v2 task API)"""
         if self.mp_face_mesh is None:
             try:
                 import mediapipe as mp
-                self.mp_face_mesh = mp.solutions.face_mesh
-                self.mp_drawing = mp.solutions.drawing_utils
-                self.log("  MediaPipe initialized successfully")
+                import urllib.request
+                from pathlib import Path
+
+                # Download model if needed
+                model_dir = Path.home() / ".mediapipe"
+                model_dir.mkdir(parents=True, exist_ok=True)
+                model_path = model_dir / "face_landmarker.task"
+
+                if not model_path.exists():
+                    self.log("  Downloading MediaPipe face_landmarker model (3.6 MB)...")
+                    url = (
+                        "https://storage.googleapis.com/mediapipe-models/"
+                        "face_landmarker/face_landmarker/float16/latest/"
+                        "face_landmarker.task"
+                    )
+                    urllib.request.urlretrieve(url, str(model_path))
+                    self.log("  ✓ Model downloaded")
+
+                BaseOptions = mp.tasks.BaseOptions
+                FaceLandmarker = mp.tasks.vision.FaceLandmarker
+                FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
+                VisionRunningMode = mp.tasks.vision.RunningMode
+
+                options = FaceLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(model_path)),
+                    running_mode=VisionRunningMode.VIDEO,
+                    num_faces=3,
+                    output_face_blendshapes=False,
+                    output_facial_transformation_matrixes=False,
+                )
+                self.mp_face_mesh = FaceLandmarker.create_from_options(options)
+                self.mp_drawing = None  # Not used with new API
+                self.log("  MediaPipe FaceLandmarker initialized successfully")
             except ImportError:
                 raise Exception("MediaPipe not installed. Run: pip install mediapipe")
+            except Exception as e:
+                raise Exception(f"MediaPipe init failed: {e}")
     
     def convert_to_portrait_mediapipe(self, input_path: str, output_path: str):
         """Convert landscape to 9:16 portrait with active speaker detection (MediaPipe)"""
@@ -3357,12 +3498,12 @@ Transcript:
         """
         # Landmarks: 13/14 outer upper/lower lip center; 0/17/13/14 vertical;
         # 61/291 mouth corners; 78/191 inner lip for finer openness.
-        upper_lip = face_landmarks.landmark[13]
-        lower_lip = face_landmarks.landmark[14]
-        mouth_left = face_landmarks.landmark[61]
-        mouth_right = face_landmarks.landmark[291]
-        inner_top = face_landmarks.landmark[78]
-        inner_bot = face_landmarks.landmark[191]
+        upper_lip = face_landmarks[13]
+        lower_lip = face_landmarks[14]
+        mouth_left = face_landmarks[61]
+        mouth_right = face_landmarks[291]
+        inner_top = face_landmarks[78]
+        inner_bot = face_landmarks[191]
 
         # Feature vector (all in normalized landmark units).
         open_h = abs(upper_lip.y - lower_lip.y)       # outer mouth height
@@ -3458,97 +3599,94 @@ Transcript:
             tracks.append(t)
             return t
 
-        with self.mp_face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=3,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        ) as face_mesh:
-            last_good_face_x = None
-            best_face_y = 0.0
-            no_face_count = 0
+        import mediapipe as mp
+        _timestamp_ms = 0
+        last_good_face_x = None
+        best_face_y = 0.0
+        no_face_count = 0
 
-            while True:
-                if self.is_cancelled():
-                    cap.release()
-                    raise Exception("Cancelled by user")
+        while True:
+            if self.is_cancelled():
+                cap.release()
+                raise Exception("Cancelled by user")
 
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = face_mesh.process(rgb_frame)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            _timestamp_ms += 33  # ~30 fps
+            results = self.mp_face_mesh.detect_for_video(mp_img, _timestamp_ms)
 
-                # Hold the last known speaker position while no face is found.
-                if last_good_face_x is not None:
-                    best_face_x = last_good_face_x
-                else:
+            # Hold the last known speaker position while no face is found.
+            if last_good_face_x is not None:
+                best_face_x = last_good_face_x
+            else:
+                best_face_x = orig_w / 2
+            max_activity = 0.0
+            audio_gate = audio_env[frame_count] if frame_count < len(audio_env) else 1.0
+
+            if results.face_landmarks:
+                faces_data = []
+                for face_landmarks in results.face_landmarks:
+                    face_x = face_landmarks[1].x * orig_w
+                    face_y = face_landmarks[1].y * orig_h
+                    track = _match_or_track(face_x, face_y)
+
+                    # Movement-dominant lip score, carrying per-track state.
+                    activity, state = self._calculate_lip_activity(
+                        face_landmarks, orig_w, orig_h, track["state"]
+                    )
+                    track["state"] = state
+                    track["buf"].append(activity)
+                    smooth_lip = sum(track["buf"]) / len(track["buf"])
+
+                    # Audio gate: talking requires actual sound at this frame.
+                    gated = smooth_lip * (0.25 + 0.75 * audio_gate)
+
+                    center_score = 1.0 - abs(face_x - orig_w / 2) / (orig_w / 2)
+                    combined = gated * (1 - center_weight) + center_score * center_weight
+
+                    faces_data.append({
+                        "x": face_x,
+                        "y": face_y,
+                        "activity": gated,
+                        "combined": combined,
+                    })
+
+                if faces_data:
+                    best = max(faces_data, key=lambda f: f["combined"])
+                    best_face_x = best["x"]
+                    best_face_y = best["y"]
+                    max_activity = best["activity"]
+                    last_good_face_x = best_face_x
+                    no_face_count = 0
+            else:
+                no_face_count += 1
+                if no_face_count > 60 and last_good_face_x is not None:
                     best_face_x = orig_w / 2
-                max_activity = 0.0
-                audio_gate = audio_env[frame_count] if frame_count < len(audio_env) else 1.0
 
-                if results.multi_face_landmarks:
-                    faces_data = []
-                    for face_landmarks in results.multi_face_landmarks:
-                        face_x = face_landmarks.landmark[1].x * orig_w
-                        face_y = face_landmarks.landmark[1].y * orig_h
-                        track = _match_or_track(face_x, face_y)
+            crop_x = int(best_face_x - crop_w / 2)
+            crop_x = max(0, min(crop_x, orig_w - crop_w))
+            crop_positions.append(crop_x)
+            face_activities.append(max_activity)
+            face_y_positions.append(best_face_y)
 
-                        # Movement-dominant lip score, carrying per-track state.
-                        activity, state = self._calculate_lip_activity(
-                            face_landmarks, orig_w, orig_h, track["state"]
-                        )
-                        track["state"] = state
-                        track["buf"].append(activity)
-                        smooth_lip = sum(track["buf"]) / len(track["buf"])
+            frame_count += 1
 
-                        # Audio gate: talking requires actual sound at this frame.
-                        gated = smooth_lip * (0.25 + 0.75 * audio_gate)
-
-                        center_score = 1.0 - abs(face_x - orig_w / 2) / (orig_w / 2)
-                        combined = gated * (1 - center_weight) + center_score * center_weight
-
-                        faces_data.append({
-                            "x": face_x,
-                            "y": face_y,
-                            "activity": gated,
-                            "combined": combined,
-                        })
-
-                    if faces_data:
-                        best = max(faces_data, key=lambda f: f["combined"])
-                        best_face_x = best["x"]
-                        best_face_y = best["y"]
-                        max_activity = best["activity"]
-                        last_good_face_x = best_face_x
-                        no_face_count = 0
+            current_time = time.time()
+            if frame_count % 30 == 0 or (current_time - last_log_time) > 2:
+                msg = f"    Pass 1: {frame_count}/{total_frames} frames analyzed"
+                if progress_callback is not None:
+                    progress = (frame_count / total_frames) * 0.4
+                    print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% "
+                          f"({frame_count}/{total_frames} frames)")
+                    sys.stdout.flush()
+                    progress_callback(progress)
                 else:
-                    no_face_count += 1
-                    if no_face_count > 60 and last_good_face_x is not None:
-                        best_face_x = orig_w / 2
-
-                crop_x = int(best_face_x - crop_w / 2)
-                crop_x = max(0, min(crop_x, orig_w - crop_w))
-                crop_positions.append(crop_x)
-                face_activities.append(max_activity)
-                face_y_positions.append(best_face_y)
-
-                frame_count += 1
-
-                current_time = time.time()
-                if frame_count % 30 == 0 or (current_time - last_log_time) > 2:
-                    msg = f"    Pass 1: {frame_count}/{total_frames} frames analyzed"
-                    if progress_callback is not None:
-                        progress = (frame_count / total_frames) * 0.4
-                        print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% "
-                              f"({frame_count}/{total_frames} frames)")
-                        sys.stdout.flush()
-                        progress_callback(progress)
-                    else:
-                        self.log(msg)
-                    last_log_time = current_time
+                    self.log(msg)
+                last_log_time = current_time
 
         return crop_positions, face_activities, face_y_positions
 
@@ -3723,9 +3861,10 @@ Transcript:
         
         os.unlink(audio_file)
         
-        # Create ASS subtitle file with time offset for hook
+        # Create ASS subtitle file with time offset for hook + user timing_offset
+        to = time_offset + float(self.caption_style_settings.get("timing_offset", 0))
         ass_file = tempfile.NamedTemporaryFile(mode='w', suffix='.ass', delete=False, encoding='utf-8').name
-        self.create_ass_subtitle_capcut(transcript, ass_file, time_offset)
+        self.create_ass_subtitle_capcut(transcript, ass_file, to)
         
         # Burn subtitles into video using GPU/CPU encoder
         # Escape path for FFmpeg on Windows
@@ -3761,11 +3900,15 @@ Transcript:
     def create_ass_subtitle_capcut(self, transcript, output_path: str, time_offset: float = 0,
                                    emphasis_words=None):
         """Create ASS subtitle file using the selected caption template.
-        
+
         Content-Quality Feature #8: styling is driven by `caption_templates.py`
         instead of a single hardcoded CapCut style. The template is chosen via
         `self.caption_template_name` (set from config) and defaults to "capcut"
         so legacy behaviour is preserved.
+
+        Frontend caption_style settings override template defaults:
+        font, font_size, color, background_color, background_opacity,
+        chunk_size, position_x/y, timing_offset.
         """
         try:
             from caption_templates import (
@@ -3774,7 +3917,71 @@ Transcript:
             )
             tpl = apply_resolved_font(get_template(self.caption_template_name))
             tpl = apply_font_override(tpl, getattr(self, "caption_font_override", "auto"))
+
+            # ── Override template with frontend caption_style settings ──
+            cs = self.caption_style_settings or {}
+            if cs.get("font"):
+                tpl = dict(tpl)  # work on a copy
+                tpl["fontname"] = cs["font"]
+            if cs.get("font_size"):
+                tpl = dict(tpl)
+                tpl["fontsize"] = int(cs["font_size"])
+            if cs.get("color"):
+                tpl = dict(tpl)
+                tpl["primary_colour"] = _hex_to_ass_color(cs["color"])
+            if cs.get("background_color") or cs.get("background_opacity") is not None:
+                tpl = dict(tpl)
+                bg = cs.get("background_color", "#000000")
+                op = cs.get("background_opacity", 0.45)
+                tpl["back_colour"] = _hex_to_ass_color(bg, op)
+            # Position: override alignment + margin_v if position_y is set
+            if cs.get("position_y") is not None:
+                tpl = dict(tpl)
+                # Map position_y (0-1) to ASS alignment:
+                #   top (0-0.33) → alignment 8 (top-center)
+                #   middle (0.33-0.66) → alignment 5 (center)
+                #   bottom (0.66-1) → alignment 2 (bottom-center)
+                py = cs["position_y"]
+                if py < 0.33:
+                    tpl["alignment"] = 8
+                    tpl["margin_v"] = int(1920 * (1 - py * 2))
+                elif py < 0.66:
+                    tpl["alignment"] = 5
+                    tpl["margin_v"] = int(1920 * (1 - py))
+                else:
+                    tpl["alignment"] = 2
+                    tpl["margin_v"] = int(1920 * (1 - py))
+            # Animation: map frontend animation type to ASS event_tags / fade settings
+            if cs.get("animation") and cs["animation"] != "none":
+                tpl = dict(tpl)
+                anim = cs["animation"]
+                if anim == "fade":
+                    tpl["fade_in"] = tpl.get("fade_in", 30)
+                    tpl["fade_out"] = tpl.get("fade_out", 40)
+                elif anim == "slide-up":
+                    # Slide-up effect via \t() vertical move on active word
+                    tpl["pop"] = True
+                    tpl["pop_scale"] = 100
+                    tpl["pop_bounce"] = 100
+                    tpl["event_tags"] = tpl.get("event_tags", "") + "\\move(0,20,0,0,0,180)"
+                elif anim == "highlight":
+                    # Pure highlight coloring, no pop/bounce
+                    tpl["pop"] = False
+                    tpl["event_tags"] = ""
+                elif anim == "typewriter":
+                    # Per-word sequential, clean fade between words
+                    tpl["per_word_event"] = True
+                    tpl["fade_in"] = tpl.get("fade_in", 25)
+                    tpl["fade_out"] = tpl.get("fade_out", 35)
+                    tpl["pop"] = False
+            # timing_offset is passed as time_offset parameter below
+
             chunk_size = get_chunk_size(tpl, self.caption_chunk_size)
+            # chunk_size from caption_style overrides everything
+            if cs.get("chunk_size") and cs["chunk_size"] > 0:
+                chunk_size = int(cs["chunk_size"])
+                tpl = dict(tpl)
+                tpl["chunk_size"] = chunk_size
             # Inject emphasis-highlight config into the template copy so
             # build_event_text can bold/colour keywords.
             kh = self.keyword_highlight_settings or {}
@@ -3944,7 +4151,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
     
     def cleanup(self):
-        """Clean up temp files"""
+        """Clean up temp files and release resources"""
+        if self.mp_face_mesh is not None:
+            try:
+                self.mp_face_mesh.close()
+            except Exception:
+                pass
+            self.mp_face_mesh = None
         import shutil
         if self.temp_dir.exists():
             shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -4205,21 +4418,89 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         cropped = frame[zy:zy + new_h, zx:zx + new_w]
         return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
 
-    def convert_to_portrait_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None):
-        """Convert landscape to 9:16 portrait with speaker tracking and progress (router method)"""
+    def _crop_positions_to_segments(self, crop_positions: list, orig_w: int,
+                                     crop_w: int, fps: float) -> list[dict]:
+        """Convert per-frame crop_x list to pan_segments format.
+
+        Returns ``[{start, end, posX}, ...]`` where posX is 0–100 (percentage
+        of the horizontal crop range).
+        """
+        if not crop_positions:
+            return []
+
+        n = len(crop_positions)
+        segments: list[dict] = []
+        current_start = 0.0
+        current_posX = self._crop_x_to_posX(crop_positions[0], orig_w, crop_w)
+
+        for i in range(1, n):
+            posX_i = self._crop_x_to_posX(crop_positions[i], orig_w, crop_w)
+            # Threshold: treat as different speaker when posX shifts >5%
+            if abs(posX_i - current_posX) > 5.0:
+                end_t = i / fps
+                segments.append({
+                    "start": round(current_start, 2),
+                    "end": round(end_t, 2),
+                    "posX": round(current_posX, 1),
+                })
+                current_start = end_t
+                current_posX = posX_i
+
+        # Final segment
+        end_t = n / fps
+        segments.append({
+            "start": round(current_start, 2),
+            "end": round(end_t, 2),
+            "posX": round(current_posX, 1),
+        })
+        return segments
+
+    @staticmethod
+    def _crop_x_to_posX(crop_x: int, orig_w: int, crop_w: int) -> float:
+        """Map a pixel crop-x back to a 0-100 posX percentage."""
+        if orig_w <= crop_w:
+            return 50.0
+        # crop_x = center_x - crop_w/2  →  center_x = crop_x + crop_w/2
+        center_x = crop_x + crop_w / 2.0
+        return (center_x / orig_w) * 100.0
+
+    def convert_to_portrait_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None, pan_segments: list = None):
+        """Convert landscape to 9:16 portrait with speaker tracking and progress (router method)
+
+        When *pan_segments* is a non-empty list of ``{start, end, posX}``
+        dicts (from a highlight's pre-computed pan segments), the analysis
+        pass is SKIPPED — crop positions are used directly.
+
+        Returns the ``speaker_segments`` (list of ``{start, end, posX}``)
+        that were used for the crop, so callers can persist them for reuse.
+        """
+        # ── Pre-computed pan_segments path (skip analysis pass) ──
+        if pan_segments and len(pan_segments) > 0:
+            self.log("  🎯 Using pre-computed pan_segments (skipping face analysis)")
+            self._portrait_from_pan_segments(
+                input_path, output_path, progress_callback,
+                pan_segments, keyword_zoom_levels, zoom_highlight)
+            return pan_segments  # already in correct format
+
         try:
             if self.face_tracking_mode == "mediapipe":
                 self.log("  Using MediaPipe (Active Speaker Detection)")
-                return self.convert_to_portrait_mediapipe_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
+                return self.convert_to_portrait_mediapipe_with_progress(
+                    input_path, output_path, progress_callback,
+                    keyword_zoom_levels, zoom_highlight)
             else:
                 self.log("  Using OpenCV (Fast Mode)")
-                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
+                return self.convert_to_portrait_opencv_with_progress(
+                    input_path, output_path, progress_callback,
+                    keyword_zoom_levels, zoom_highlight)
         except Exception as e:
             # Fallback to OpenCV if MediaPipe fails
             if self.face_tracking_mode == "mediapipe":
                 self.log(f"  ⚠ MediaPipe failed: {e}")
                 self.log("  Falling back to OpenCV mode...")
-                return self.convert_to_portrait_opencv_with_progress(input_path, output_path, progress_callback, keyword_zoom_levels, zoom_highlight)
+                return self.convert_to_portrait_opencv_with_progress(
+                    input_path, output_path, progress_callback,
+                    keyword_zoom_levels, zoom_highlight)
             else:
                 raise
     
@@ -4230,6 +4511,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         print("[DEBUG] Starting portrait conversion...")
         print(f"[DEBUG] Input: {input_path}")
         print(f"[DEBUG] Output: {output_path}")
+        import traceback as _tb
+        if input_path is None:
+            print("[CRITICAL] input_path is None! Stack:")
+            _tb.print_stack()
+            raise Exception("Portrait conversion failed: input_path is None")
+        if not os.path.exists(input_path):
+            print(f"[CRITICAL] input_path does not exist: {input_path}")
+            _tb.print_stack()
+            raise Exception(f"Portrait conversion failed: file not found: {input_path}")
         sys.stdout.flush()
         
         cap = cv2.VideoCapture(input_path)
@@ -4442,7 +4732,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         progress_callback(1.0)
         print("[DEBUG] Portrait conversion complete")
         sys.stdout.flush()
-        
+
         # Cleanup temp video
         try:
             os.unlink(temp_video)
@@ -4451,9 +4741,143 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         except Exception as e:
             print(f"[WARNING] Failed to cleanup temp video: {e}")
             sys.stdout.flush()
-    
+
+        # Return speaker_segments from the OpenCV pass for reuse
+        return self._crop_positions_to_segments(
+            crop_positions, orig_w, crop_w, fps)
+
+    def _portrait_from_pan_segments(self, input_path: str, output_path: str,
+                                     progress_callback, pan_segments: list,
+                                     keyword_zoom_levels=None, zoom_highlight=None):
+        """Direct 9:16 crop using pre-computed pan_segments (skip analysis pass)."""
+        import time as _time
+
+        cap = cv2.VideoCapture(input_path)
+        if not cap.isOpened():
+            raise Exception(f"Failed to open video: {input_path}")
+
+        orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        if total_frames == 0 or fps == 0:
+            cap.release()
+            raise Exception(f"Invalid video: {total_frames} frames, {fps} fps")
+
+        target_ratio = 9 / 16
+        crop_w = int(orig_h * target_ratio)
+        out_w, out_h = 1080, 1920
+
+        if zoom_highlight and not keyword_zoom_levels:
+            keyword_zoom_levels = self._build_keyword_zoom_timeline(zoom_highlight, total_frames, fps)
+
+        # ── Build per-frame posX from pan_segments ──
+        segments = sorted(pan_segments, key=lambda s: s["start"])
+        seg_idx = 0
+        crop_positions = []
+        for fi in range(total_frames):
+            t = fi / fps
+            # Advance segment pointer
+            while seg_idx + 1 < len(segments) and t >= segments[seg_idx + 1]["start"]:
+                seg_idx += 1
+            seg = segments[seg_idx]
+            # posX is 0-100 percentage of horizontal position
+            # 0 = far left speaker, 100 = far right speaker
+            # Invert: posX=0 means crop_x=0, posX=100 means crop_x=orig_w-crop_w
+            center_x = (seg["posX"] / 100.0) * orig_w
+            crop_x = int(center_x - crop_w / 2)
+            crop_x = max(0, min(crop_x, orig_w - crop_w))
+            crop_positions.append(crop_x)
+
+        progress_callback(0.05)
+
+        # ── Stabilize ──
+        crop_positions = self.stabilize_positions(crop_positions)
+        progress_callback(0.10)
+
+        # ── Write output ──
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        temp_video = tempfile.NamedTemporaryFile(suffix='.mkv', delete=False).name
+        out = self._LosslessWriter(self, temp_video, fps, (out_w, out_h))
+        if not out.isOpened():
+            cap.release()
+            raise Exception(f"Failed to create VideoWriter: {temp_video}")
+
+        frame_idx = 0
+        anchor_y = 0.5
+        kwz = keyword_zoom_levels or []
+        last_log_time = 0
+        while True:
+            if self.is_cancelled():
+                cap.release()
+                out.release()
+                try:
+                    os.unlink(temp_video)
+                except Exception:
+                    pass
+                raise Exception("Cancelled by user")
+
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            zoom = kwz[frame_idx] if frame_idx < len(kwz) else 1.0
+            face_y = 0.0  # pan_segments doesn't carry face_y
+            crop_x = crop_positions[frame_idx] if frame_idx < len(crop_positions) else 0
+            result = self._crop_with_zoom(frame, crop_x, crop_w, orig_h, orig_w,
+                                           orig_h, out_w, out_h, zoom,
+                                           face_y, anchor_y)
+            out.write(result)
+            frame_idx += 1
+
+            now = _time.time()
+            if frame_idx % 30 == 0 or (now - last_log_time) > 2:
+                p = min(0.85, 0.10 + (frame_idx / total_frames) * 0.75)
+                progress_callback(p)
+                last_log_time = now
+
+        cap.release()
+        out.release()
+
+        # ── Merge audio ──
+        progress_callback(0.88)
+        encoder_args = self.get_video_encoder_args()
+        cmd = [
+            self.ffmpeg_path, "-y",
+            "-i", temp_video,
+            "-i", input_path,
+            "-c:v", encoder_args[1],
+            "-preset", "fast",
+            "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k",
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-shortest",
+            output_path,
+        ]
+        self.log_ffmpeg_command(cmd, "Portrait from pan_segments (merge audio)")
+        result = self._run_ffmpeg_subprocess(cmd)
+        if result.returncode != 0:
+            raise Exception("Audio merge failed in pan_segments portrait")
+        progress_callback(1.0)
+        try:
+            os.unlink(temp_video)
+        except Exception:
+            pass
+
     def convert_to_portrait_mediapipe_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None):
         """Convert landscape to 9:16 portrait with active speaker detection and progress (MediaPipe)"""
+        
+        import traceback as _tb
+        if input_path is None:
+            print("[CRITICAL][MediaPipe] input_path is None! Stack:")
+            _tb.print_stack()
+            raise Exception("MediaPipe portrait conversion failed: input_path is None")
+        if not os.path.exists(input_path):
+            print(f"[CRITICAL][MediaPipe] file not found: {input_path}")
+            _tb.print_stack()
+            raise Exception(f"MediaPipe portrait conversion failed: file not found: {input_path}")
         
         # Initialize MediaPipe
         self._init_mediapipe()
@@ -4640,6 +5064,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         except Exception as e:
             print(f"[WARNING] Failed to cleanup temp video: {e}")
             sys.stdout.flush()
+
+        # Return speaker_segments so callers can persist for reuse
+        return self._crop_positions_to_segments(
+            crop_positions, orig_w, crop_w, fps)
     
     def add_hook_with_progress(self, input_path: str, hook_text: str, output_path: str, progress_callback, audio_path: str = None) -> float:
         """Add hook scene at the beginning with progress tracking.
@@ -4811,7 +5239,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # === Render hook overlay using PIL (supports user-customized font, colors, corners) ===
         from PIL import Image, ImageDraw, ImageFont
 
-        font_size_frac = float(style.get("font_size", 0.054))
+        raw_font_size = style.get("font_size", 42)
+        # Support both old ratio config (< 1) and new px config (>= 14)
+        try:
+            raw_font_size = float(raw_font_size)
+            if raw_font_size <= 1:
+                font_px = max(20, int(raw_font_size * width))
+            else:
+                font_px = max(20, int(raw_font_size))
+        except (ValueError, TypeError):
+            font_px = 42
         font_color_hex = style.get("font_color", "#FFD700")
         bg_enabled = bool(style.get("bg_enabled", True))
         bg_color_hex = style.get("bg_color", "#FFFFFF")
@@ -4825,7 +5262,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Resolve font path with sensible fallbacks
         font_candidates = [user_font_path, self._find_system_font_bold()]
         pil_font = None
-        font_px = max(20, int(font_size_frac * width))
         for candidate in font_candidates:
             if not candidate or not os.path.exists(candidate):
                 continue
@@ -5072,81 +5508,102 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         return hook_duration
     
-    def add_captions_api_with_progress(self, input_path: str, output_path: str, audio_source: str = None, time_offset: float = 0, progress_callback=None):
-        """Add CapCut-style captions using OpenAI Whisper API with progress"""
-        
-        if progress_callback:
-            progress_callback(0.1)
-        
-        # Use audio_source if provided, otherwise use input_path
-        transcribe_source = audio_source if audio_source else input_path
-        
-        # Extract audio from video
-        audio_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False).name
-        cmd = [
-            self.ffmpeg_path, "-y",
-            "-i", transcribe_source,
-            "-vn",
-            "-acodec", "pcm_s16le",
-            "-ar", "16000",
-            "-ac", "1",
-            audio_file
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        
-        if result.returncode != 0:
-            self.log("  ❌ CAPTIONS FAILED: Could not extract audio from video. Video saved WITHOUT subtitles.")
-            import shutil
-            shutil.copy(input_path, output_path)
-            return
-        
-        if progress_callback:
-            progress_callback(0.2)
-        
-        # Check if audio file exists
-        if not os.path.exists(audio_file) or os.path.getsize(audio_file) < 1000:
-            self.log("  ❌ CAPTIONS FAILED: Audio file is empty or missing. Video saved WITHOUT subtitles.")
-            import shutil
-            shutil.copy(input_path, output_path)
-            if os.path.exists(audio_file):
+    def add_captions_api_with_progress(self, input_path: str, output_path: str, audio_source: str = None, time_offset: float = 0, progress_callback=None, pre_transcript: list = None):
+        """Add CapCut-style captions using OpenAI Whisper API with progress.
+
+        When *pre_transcript* is a non-empty list of ``{start, end, text}``
+        word-level dicts (from a highlight's pre-computed transcript), the
+        Whisper upload and API call are SKIPPED — the transcript is used
+        directly to build the ASS captions.
+        """
+
+        from types import SimpleNamespace
+
+        if pre_transcript and len(pre_transcript) > 0:
+            # ── Use pre-computed transcript; skip audio extraction + Whisper ──
+            self.log("  📝 Using pre-computed highlight transcript (skipping Whisper)")
+            dummy_word = lambda w: SimpleNamespace(start=w["start"], end=w["end"], word=w["text"].strip())
+            words = [dummy_word(w) for w in pre_transcript]
+            transcript = SimpleNamespace(words=words)
+
+            if progress_callback:
+                progress_callback(0.3)  # jump past audio steps
+
+        else:
+            # ── Original path: extract audio → transcribe via Whisper API ──
+            if progress_callback:
+                progress_callback(0.1)
+
+            # Use audio_source if provided, otherwise use input_path
+            transcribe_source = audio_source if audio_source else input_path
+
+            # Extract audio from video
+            audio_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False).name
+            cmd = [
+                self.ffmpeg_path, "-y",
+                "-i", transcribe_source,
+                "-vn",
+                "-acodec", "pcm_s16le",
+                "-ar", "16000",
+                "-ac", "1",
+                audio_file
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+
+            if result.returncode != 0:
+                self.log("  ❌ CAPTIONS FAILED: Could not extract audio from video. Video saved WITHOUT subtitles.")
+                import shutil
+                shutil.copy(input_path, output_path)
+                return
+
+            if progress_callback:
+                progress_callback(0.2)
+
+            # Check if audio file exists
+            if not os.path.exists(audio_file) or os.path.getsize(audio_file) < 1000:
+                self.log("  ❌ CAPTIONS FAILED: Audio file is empty or missing. Video saved WITHOUT subtitles.")
+                import shutil
+                shutil.copy(input_path, output_path)
+                if os.path.exists(audio_file):
+                    os.unlink(audio_file)
+                return
+
+            # Get audio duration for token reporting
+            probe_cmd = [self.ffmpeg_path, "-i", audio_file, "-f", "null", "-"]
+            result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+            duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
+            audio_duration = 0
+            if duration_match:
+                h, m, s = duration_match.groups()
+                audio_duration = int(h) * 3600 + int(m) * 60 + float(s)
+                self.report_tokens(0, 0, audio_duration, 0)
+                self._track_model_usage(self.whisper_model, "Caption Maker (Whisper)", audio_seconds=audio_duration)
+
+            if progress_callback:
+                progress_callback(0.3)
+
+            # Transcribe using Whisper API (raw HTTP for proxy compatibility)
+            try:
+                transcript = self._whisper_transcribe_words_api(audio_file)
+            except Exception as e:
+                self.log(f"  ❌ CAPTIONS FAILED: Whisper transcription error: {e}")
+                self.log(f"     Caption Maker provider likely doesn't support Whisper (audio/transcriptions).")
+                self.log(f"     Model: {self.whisper_model}, Base URL: {self.caption_client.base_url}")
+                self.log(f"     ⚠ Video saved WITHOUT subtitles. Configure Caption Maker with a Whisper-compatible provider.")
+                import shutil
+                shutil.copy(input_path, output_path)
                 os.unlink(audio_file)
-            return
-        
-        # Get audio duration for token reporting
-        probe_cmd = [self.ffmpeg_path, "-i", audio_file, "-f", "null", "-"]
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-        duration_match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
-        audio_duration = 0
-        if duration_match:
-            h, m, s = duration_match.groups()
-            audio_duration = int(h) * 3600 + int(m) * 60 + float(s)
-            self.report_tokens(0, 0, audio_duration, 0)
-            self._track_model_usage(self.whisper_model, "Caption Maker (Whisper)", audio_seconds=audio_duration)
-        
-        if progress_callback:
-            progress_callback(0.3)
-        
-        # Transcribe using Whisper API (raw HTTP for proxy compatibility)
-        try:
-            transcript = self._whisper_transcribe_words_api(audio_file)
-        except Exception as e:
-            self.log(f"  ❌ CAPTIONS FAILED: Whisper transcription error: {e}")
-            self.log(f"     Caption Maker provider likely doesn't support Whisper (audio/transcriptions).")
-            self.log(f"     Model: {self.whisper_model}, Base URL: {self.caption_client.base_url}")
-            self.log(f"     ⚠ Video saved WITHOUT subtitles. Configure Caption Maker with a Whisper-compatible provider.")
-            import shutil
-            shutil.copy(input_path, output_path)
+                return
+
             os.unlink(audio_file)
-            return
-        
-        os.unlink(audio_file)
         
         if progress_callback:
             progress_callback(0.5)
         
-        # Create ASS subtitle file
+        # Create ASS subtitle file — combine hook offset + user timing_offset
+        to = time_offset + float(self.caption_style_settings.get("timing_offset", 0))
         ass_file = tempfile.NamedTemporaryFile(mode='w', suffix='.ass', delete=False, encoding='utf-8').name
-        self.create_ass_subtitle_capcut(transcript, ass_file, time_offset)
+        self.create_ass_subtitle_capcut(transcript, ass_file, to)
         
         if progress_callback:
             progress_callback(0.6)
@@ -5383,7 +5840,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if not Path(output_path).exists():
             raise Exception("Failed to apply credit watermark")
 
-    def find_highlights_only(self, url: str, num_clips: int = 5) -> dict:
+    def find_highlights_only(self, url: str, num_clips: int = 10) -> dict:
         """Phase 1: Download subtitle only and find highlights (no video download)
         
         Returns:
@@ -5471,7 +5928,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         return session_data
     
-    def find_highlights_only_with_whisper(self, url: str, num_clips: int = 5) -> dict:
+    def find_highlights_only_with_whisper(self, url: str, num_clips: int = 10) -> dict:
         """Phase 1 (no-subtitle path): Download full video, transcribe with Whisper,
         then find highlights.
 
@@ -5704,29 +6161,47 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if self.is_cancelled():
                 return
             
-            # Step A: Download video section for this clip
-            self.set_progress(f"Clip {i}/{total_clips}: Downloading video section...", 
-                            0.05 + (0.9 * (i - 1) / total_clips))
-            self.log(f"\n[Clip {i}/{total_clips}] Downloading: {highlight.get('title', 'Untitled')}")
-            
-            section_filename = f"section_{i:03d}.mp4"
-            section_path = str(self.temp_dir / section_filename)
-            
-            try:
-                video_path = self.download_video_section(
-                    url, 
-                    highlight["start_time"], 
-                    highlight["end_time"],
-                    section_path
-                )
-            except Exception as e:
-                self.log(f"  ✗ Failed to download section: {e}")
-                raise Exception(
-                    f"Failed to download video section for clip {i}!\n\n"
-                    f"Title: {highlight.get('title', 'Untitled')}\n"
-                    f"Time: {highlight['start_time']} → {highlight['end_time']}\n\n"
-                    f"Error: {str(e)}"
-                )
+            # Validate required fields
+            st = highlight.get("start_time")
+            et = highlight.get("end_time")
+            if not st or not et:
+                self.log(f"  ⚠ Skipping clip {i}: missing start_time or end_time")
+                self.log(f"     Data: { {k: highlight.get(k) for k in ('title','start_time','end_time')} }")
+                continue
+
+            # Step A: Download video section for this clip (cached in download/)
+            base_progress = 0.05 + (0.9 * (i - 1) / total_clips)
+            clip_range = 0.9 / total_clips
+
+            download_dir = session_dir / "download"
+            download_dir.mkdir(parents=True, exist_ok=True)
+            section_filename = f"{highlight.get('id', f'section_{i:03d}')}.mp4"
+            section_path = str(download_dir / section_filename)
+
+            if os.path.exists(section_path) and os.path.getsize(section_path) > 1000:
+                self.log(f"  ✓ Using cached download: {section_filename}")
+                video_path = section_path
+            else:
+                self.set_progress(f"Clip {i}/{total_clips}: Downloading video section...", base_progress)
+                self.log(f"\n[Clip {i}/{total_clips}] Downloading: {highlight.get('title', 'Untitled')}")
+
+                try:
+                    video_path = self.download_video_section(
+                        url,
+                        st,
+                        et,
+                        section_path,
+                        base_progress=base_progress,
+                        progress_range=clip_range
+                    )
+                except Exception as e:
+                    self.log(f"  ✗ Failed to download section: {e}")
+                    raise Exception(
+                        f"Failed to download video section for clip {i}!\n\n"
+                        f"Title: {highlight.get('title', 'Untitled')}\n"
+                        f"Time: {st} → {et}\n\n"
+                        f"Error: {str(e)}"
+                    )
             
             # Step B: Process the downloaded section
             # Create clip-specific folder
@@ -5738,35 +6213,56 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             self.output_dir = clip_folder.parent
             
             try:
+                # Extract pre-computed transcript & pan_segments from highlight
+                # if available (from autoframe / manual edit pass).
+                # Prefer speaker_segments (MediaPipe active-speaker) over
+                # pan_segments (simple face tracker) when both exist.
+                tx_data = highlight.get("transcript")  # list of {start,end,text}
+                pan_data = highlight.get("pan_segments")  # list of {start,end,posX}
+                spk_data = highlight.get("speaker_segments")
+                if spk_data and len(spk_data) > 0:
+                    pan_data = spk_data  # MediaPipe result wins over face tracker
+
                 # Pass pre_cut=True since we downloaded the section already
-                self.process_clip(video_path, highlight, i, total_clips, 
+                self.process_clip(video_path, highlight, i, total_clips,
                                 add_captions=add_captions, add_hook=add_hook,
-                                pre_cut=True)
+                                pre_cut=True,
+                                transcript_data=tx_data if tx_data and len(tx_data) > 0 else None,
+                                pan_segments=pan_data if pan_data and len(pan_data) > 0 else None)
             finally:
                 # Restore original output_dir
                 self.output_dir = original_output_dir
             
-            # Clean up section file after processing
-            try:
-                if Path(video_path).exists():
-                    os.remove(video_path)
-            except Exception:
-                pass
-        
-        # Cleanup temp files
-        self.set_progress("Cleaning up...", 0.95)
-        self.cleanup()
-        
+            # Note: section file preserved on disk (user wants original video kept)
+
+            # Persist speaker_segments into session_data.json so the render
+            # endpoint can reuse them without re-running MediaPipe.
+            if highlight.get("speaker_segments"):
+                session_data_file = session_dir / "session_data.json"
+                if session_data_file.exists():
+                    try:
+                        with open(session_data_file, "r", encoding="utf-8") as f:
+                            sdata = json.load(f)
+                        for h in sdata.get("highlights", []):
+                            if h.get("id") == highlight.get("id"):
+                                h["speaker_segments"] = highlight["speaker_segments"]
+                                self.log(f"  ✓ Persisted speaker_segments for clip {i}")
+                                break
+                        with open(session_data_file, "w", encoding="utf-8") as f:
+                            json.dump(sdata, f, indent=2, ensure_ascii=False)
+                    except Exception as e:
+                        self.log(f"  ⚠ Could not persist speaker_segments: {e}")
+
         # Update session status to completed
         session_data_file = session_dir / "session_data.json"
         if session_data_file.exists():
             with open(session_data_file, "r", encoding="utf-8") as f:
                 session_data = json.load(f)
-            
+
             session_data["status"] = "completed"
             session_data["completed_at"] = datetime.now().isoformat()
             session_data["clips_processed"] = total_clips
-            
+
             with open(session_data_file, "w", encoding="utf-8") as f:
                 json.dump(session_data, f, indent=2, ensure_ascii=False)
         

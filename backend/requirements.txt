@@ -10,3 +10,6 @@ yt-dlp>=2024.0.0
 numpy>=1.24.0
 Pillow>=10.0.0
 requests>=2.31.0
+
+# Auto-framing face detection
+mediapipe>=0.10.0

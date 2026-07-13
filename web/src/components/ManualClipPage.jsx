@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ArrowLeft, Plus, X, MessageSquareText, Anchor } from 'lucide-react'
+import { ArrowLeft, Plus, X, MessageSquareText, Anchor, LoaderCircle } from 'lucide-react'
+import api from '../services/api'
 
 function ClipRow({ index, start, end, title, onChange, onRemove }) {
   return (
@@ -79,8 +80,10 @@ export default function ManualClipPage() {
   const navigate = useNavigate()
   const [url, setUrl] = useState('')
   const [clips, setClips] = useState([{ start: '', end: '', title: '' }])
-  const [captionEnabled, setCaptionEnabled] = useState(false)
-  const [hookEnabled, setHookEnabled] = useState(false)
+  const [captionEnabled, setCaptionEnabled] = useState(true)
+  const [hookEnabled, setHookEnabled] = useState(true)
+  const [isProcessing, setIsProcessing] = useState(false)
+  const [error, setError] = useState('')
 
   function updateClip(index, field, value) {
     setClips((prev) => {
@@ -103,22 +106,42 @@ export default function ManualClipPage() {
     setClips((prev) => prev.filter((_, i) => i !== index))
   }
 
-  function handleProcess() {
+  async function handleProcess() {
     if (!url.trim()) {
-      alert('Please enter a YouTube URL.')
+      setError('Please enter a YouTube URL.')
       return
     }
     const validClips = clips.filter((c) => c.start.trim() && c.end.trim())
     if (validClips.length === 0) {
-      alert('Please add at least one clip with start and end times.')
+      setError('Please add at least one clip with start and end times.')
       return
     }
-    const enhancements = []
-    if (captionEnabled) enhancements.push('Captions')
-    if (hookEnabled) enhancements.push('Hook Text')
-    alert(
-      `Processing ${validClips.length} manual clip(s)\nEnhancements: ${enhancements.join(' + ') || 'None'}\nURL: ${url}\n\n(Backend not connected — mock)`
-    )
+    setError('')
+    setIsProcessing(true)
+    try {
+      const payload = {
+        url: url.trim(),
+        clips: validClips.map((c) => ({
+          start_time: c.start.trim(),
+          end_time: c.end.trim(),
+          title: c.title.trim() || `Clip ${clips.indexOf(c) + 1}`,
+          duration_seconds: 0,
+          hook_text: '',
+          description: '',
+          virality_score: 0,
+        })),
+        add_captions: captionEnabled,
+        add_hook: hookEnabled,
+        subtitle_language: 'id',
+      }
+      const { data } = await api.processManual(payload)
+      navigate(`/dashboard/studio/${data.task_id}/processing`)
+    } catch (err) {
+      const msg = err.response?.data?.detail || err.message || 'Failed to start processing'
+      setError(msg)
+    } finally {
+      setIsProcessing(false)
+    }
   }
 
   return (
@@ -203,13 +226,19 @@ export default function ManualClipPage() {
             />
           </div>
 
-          {/* Process button — inside scroll (matches Python layout) */}
+          {error && (
+            <p className="text-xs text-red-400 text-center">{error}</p>
+          )}
+
+          {/* Process button */}
           <button
             type="button"
             onClick={handleProcess}
-            className="w-full py-3.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold transition-colors shadow-lg shadow-blue-600/20 flex items-center justify-center gap-2"
+            disabled={isProcessing}
+            className="w-full py-3.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-zinc-700 disabled:cursor-not-allowed text-white text-sm font-bold transition-colors shadow-lg shadow-blue-600/20 flex items-center justify-center gap-2"
           >
-            🎬 Process Manual Clips
+            {isProcessing ? <LoaderCircle size={18} className="animate-spin" /> : '🎬'}
+            {isProcessing ? 'Starting...' : 'Process Manual Clips'}
           </button>
         </div>
       </main>

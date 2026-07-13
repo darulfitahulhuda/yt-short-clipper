@@ -81,7 +81,10 @@ class ClipResultCard(ctk.CTkFrame):
         def extract():
             try:
                 import cv2
-                cap = cv2.VideoCapture(str(self.task.video_path))
+                vp = self.task.video_path
+                if vp is None:
+                    return
+                cap = cv2.VideoCapture(str(vp))
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 15)
                 ret, img = cap.read()
                 cap.release()

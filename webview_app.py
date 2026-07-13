@@ -93,7 +93,7 @@ class WebAPI:
         cfg_mgr.save()
         return {"status": "saved"}
 
-    def start_processing(self, url, num_clips=5, add_captions=True, add_hook=False, subtitle_lang="id"):
+    def start_processing(self, url, num_clips=10, add_captions=True, add_hook=False, subtitle_lang="id"):
         if self.thread and self.thread.is_alive():
             return {"status": "busy"}
         self.thread = threading.Thread(

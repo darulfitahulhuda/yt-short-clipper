@@ -1,326 +1,508 @@
-import { useState } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { useNavigate, useLocation, useParams } from 'react-router-dom'
 import {
-  ArrowLeft,
-  MessageSquareText,
-  Anchor,
-  Mic,
-  X,
-  CheckCircle2,
-  Circle,
+  ArrowLeft, MessageSquareText, Anchor, Mic, X,
+  CheckCircle2, Circle, LoaderCircle, Clock, Play,
+  FileText, Sparkles, ChevronDown, ChevronUp, Download,
 } from 'lucide-react'
+import api from '../services/api'
+import ConfirmModal from './ui/ConfirmModal'
 
-const MOCK_HIGHLIGHTS = [
-  {
-    id: 1,
-    rank: 1,
-    title: 'Sindiran Tajam Olahraga di Indonesia',
-    viralityScore: 9,
-    viralTier: '🔥',
-    viralScore100: 88,
-    hookText: 'Kita semua tahu, olahraga di Indonesia tuh...',
-    transcriptText:
-      'Jadi begini, olahraga di Indonesia itu selalu jadi bahan perbincangan hangat. Mulai dari prestasi yang naik turun, sampai kontroversi yang nggak ada habisnya. Yang paling baru, kita lihat sendiri bagaimana atlet-atlet kita berjuang di kancah internasional tapi kadang kurang didukung dari segi pembinaan dan fasilitas. Ini ironis banget sebenarnya.',
-    startTime: '00:14:03',
-    endTime: '00:14:41',
-    durationSeconds: 38,
-    checked: true,
-  },
-  {
-    id: 2,
-    rank: 2,
-    title: 'Reaksi Publik Soal Keputusan Kontroversial',
-    viralityScore: 6,
-    viralTier: '⚡',
-    viralScore100: 62,
-    hookText: 'Publik langsung bereaksi keras begitu keputusan itu diumumkan...',
-    transcriptText:
-      'Reaksi publik nggak main-main. Dalam hitungan menit, media sosial langsung dibanjiri komentar-komentar pedas. Banyak yang mempertanyakan dasar pengambilan keputusan tersebut. Apakah sudah melalui kajian yang matang? Atau hanya berdasarkan kepentingan sesaat? Ini yang jadi pertanyaan besar banyak orang.',
-    startTime: '00:21:15',
-    endTime: '00:21:44',
-    durationSeconds: 29,
-    checked: true,
-  },
-  {
-    id: 3,
-    rank: 3,
-    title: 'Momen Tak Terduga yang Bikin Ngakak',
-    viralityScore: 4,
-    viralTier: '📉',
-    viralScore100: 41,
-    hookText: 'Nggak ada yang nyangka kalau ini bakal terjadi...',
-    transcriptText:
-      'Suasana yang awalnya serius mendadak berubah jadi kocak. Semua orang yang ada di lokasi langsung tertawa terbahak-bahak. Bahkan yang biasanya serius pun ikut ketawa. Momen-momen kayak gini yang bikin acara jadi lebih hidup dan berkesan. Nggak rugi kita nonton sampai akhir.',
-    startTime: '00:35:50',
-    endTime: '00:36:12',
-    durationSeconds: 22,
-    checked: false,
-  },
-]
+function parseSeconds(ts) {
+  if (!ts) return 0
+  const s = ts.replace(',', '.').trim()
+  const parts = s.split(':').map(Number)
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  return parts[0] || 0
+}
 
-function ViralityBadge({ score, tier, score100 }) {
-  let color, emoji, label
-  if (score >= 7) {
-    color = '#27ae60'
-    emoji = '🔥'
-    label = 'Strong'
-  } else if (score >= 5) {
-    color = '#f39c12'
-    emoji = '⚡'
-    label = 'Medium'
-  } else if (score > 0) {
-    color = '#e74c3c'
-    emoji = '📉'
-    label = 'Low'
-  } else {
-    color = '#6b7280'
-    emoji = '❓'
-    label = 'Unknown'
+function mapHighlight(h, i) {
+  const startTime = h.start_time || h.startTime || '00:00:00'
+  const endTime = h.end_time || h.endTime || '00:00:10'
+  const computed = parseSeconds(endTime) - parseSeconds(startTime)
+  return {
+    id: h.id || (i + 1), rank: i + 1, title: h.title || h.hook_text || `Highlight #${i + 1}`,
+    description: h.description || '',
+    viralityScore: h.virality_score || h.viralityScore || 5,
+    viralTier: h.viral_tier || '', viralScore100: h.viral_score_100 || 0,
+    hookText: h.hook_text || '',
+    transcriptText: h.transcript_text || h.reasoning || '',
+    startTime, endTime,
+    durationSeconds: Math.round((h.duration_seconds || h.durationSeconds || Math.max(computed, 0) || 10) * 10) / 10,
+    checked: true,
+    isDownloaded: Boolean(h.is_downloaded),
+    downloadPath: h.is_downloaded || '',
   }
+}
+
+function ViralityBadge({ score }) {
+  const isHigh = score >= 7
+  const isMed = score >= 5
+  const color = isHigh ? 'from-emerald-600 to-emerald-500' : isMed ? 'from-amber-600 to-amber-500' : 'from-red-600 to-red-500'
+  const label = isHigh ? '🔥 High' : isMed ? '⚡ Medium' : '📉 Low'
 
   return (
-    <div className="flex items-center gap-1.5 text-xs font-bold" style={{ color }}>
-      <span>{emoji} {score}/10</span>
-      {tier && (
-        <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: `${color}20`, color }}>
-          {tier} {score100}
-        </span>
-      )}
-      <span className="text-[10px] opacity-70 font-medium">{label}</span>
+    <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r ${color} text-white text-[10px] font-bold leading-none shadow-sm`}>
+      {label} · {score}/10
+    </span>
+  )
+}
+
+function TimelineBar({ start, end, totalDuration }) {
+  const pct = totalDuration > 0 ? ((end - start) / totalDuration) * 100 : 0
+  const left = totalDuration > 0 ? (start / totalDuration) * 100 : 0
+  return (
+    <div className="relative w-full h-1 bg-zinc-800 rounded-full overflow-hidden">
+      <div
+        className="absolute h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full"
+        style={{ left: `${left}%`, width: `${Math.max(pct, 2)}%` }}
+      />
     </div>
   )
 }
 
-function ToggleSwitch({ label, icon: Icon, checked, onChange }) {
-  return (
-    <div className="flex items-center justify-between py-2.5 px-4 first:pt-3 last:pb-3">
-      <div className="flex items-center gap-2.5">
-        <Icon size={18} className="text-gray-400" />
-        <span className="text-sm font-medium text-gray-200">{label}</span>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={onChange}
-        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 focus:ring-offset-gray-900 ${
-          checked ? 'bg-indigo-600' : 'bg-gray-600'
-        }`}
-      >
-        <span
-          className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform ${
-            checked ? 'translate-x-4' : 'translate-x-0'
-          }`}
-        />
-      </button>
-    </div>
-  )
-}
-
-function HighlightCard({ highlight, index, onToggle, onAttach, onClear, attachedFile }) {
-  const startDisplay = highlight.startTime
-  const endDisplay = highlight.endTime
+function HighlightCard({ highlight, onToggle, onAttach, onClear, attachedFile, onDownload, downloadingId, downloadProgress, onOpenEditor }) {
+  const [expanded, setExpanded] = useState(false)
+  const prog = downloadProgress
+  const isDl = downloadingId === highlight.id
+  const isDone = highlight.isDownloaded
 
   return (
-    <div className="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden">
-      <div className="p-4">
-        <div className="flex items-start justify-between mb-3">
-          <div className="flex items-center gap-3">
-            <button type="button" onClick={() => onToggle(highlight.id)} className="mt-0.5">
-              {highlight.checked ? (
-                <CheckCircle2 size={22} className="text-indigo-500" />
-              ) : (
-                <Circle size={22} className="text-gray-500 hover:text-gray-300 transition-colors" />
-              )}
-            </button>
-            <div>
-              <h3 className="text-sm font-bold text-white leading-tight">
-                #{highlight.rank} {highlight.title}
-              </h3>
-            </div>
+    <div className="group bg-zinc-900/60 border border-zinc-800 rounded-xl p-5 transition-all hover:shadow-lg hover:shadow-indigo-500/5 hover:border-zinc-700">
+      <div className="flex items-start justify-between mb-3">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <button type="button" onClick={() => onToggle(highlight.id)} className="shrink-0 mt-0.5">
+            {highlight.checked ? (
+              <div className="w-5 h-5 rounded-full bg-indigo-500 flex items-center justify-center shadow-sm shadow-indigo-500/30">
+                <CheckCircle2 size={14} className="text-white" />
+              </div>
+            ) : (
+              <Circle size={20} className="text-zinc-600 group-hover:text-zinc-400 transition-colors" />
+            )}
+          </button>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-white truncate leading-snug">
+              <span className="text-indigo-400 font-bold mr-1">#{highlight.rank}</span>
+              {highlight.title}
+            </h3>
+            {highlight.description && (
+              <p className="text-xs text-zinc-400 leading-relaxed line-clamp-2 mt-1">{highlight.description}</p>
+            )}
           </div>
-          <ViralityBadge
-            score={highlight.viralityScore}
-            tier={highlight.viralTier}
-            score100={highlight.viralScore100}
-          />
         </div>
+        <ViralityBadge score={highlight.viralityScore} />
+      </div>
 
-        {highlight.hookText && (
-          <div className="flex items-start gap-2 mb-2.5">
-            <span className="text-yellow-400 mt-0.5 text-sm">🪝</span>
-            <p className="text-sm font-semibold text-yellow-400">{highlight.hookText}</p>
+      {highlight.hookText && (
+        <div className="flex items-start gap-2 mb-3 pl-8">
+          <Sparkles size={14} className="text-amber-400 shrink-0 mt-0.5" />
+          <p className="text-sm text-amber-400/90 leading-snug">{highlight.hookText}</p>
+        </div>
+      )}
+
+      {/* Transcript accordion */}
+      <div className="mb-3 pl-8">
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          className="w-full flex items-center gap-2 px-3.5 py-2 rounded-lg bg-zinc-900/80 border border-zinc-800/50 hover:border-zinc-700 transition-all text-left"
+        >
+          <FileText size={13} className="text-zinc-500 shrink-0" />
+          <span className="text-[11px] font-medium text-zinc-400 flex-1">Transcript</span>
+          {expanded ? (
+            <ChevronUp size={14} className="text-zinc-500 shrink-0" />
+          ) : (
+            <ChevronDown size={14} className="text-zinc-500 shrink-0" />
+          )}
+        </button>
+        {expanded && (
+          <div className="mt-1.5 max-h-32 overflow-y-auto bg-zinc-900/50 rounded-lg px-3.5 py-3 border border-zinc-800/40 scrollbar-thin scrollbar-thumb-zinc-800 scrollbar-track-transparent">
+            <p className="text-[12px] text-zinc-400 leading-relaxed font-mono whitespace-pre-wrap">
+              {highlight.transcriptText || 'No transcript available.'}
+            </p>
           </div>
         )}
+      </div>
 
-        <div className="bg-gray-900/80 rounded-lg px-3.5 py-3 mb-3 border border-gray-700/50">
-          <p className="text-[11px] font-semibold text-gray-400 mb-1.5">💬 Isi Percakapan:</p>
-          <p className="text-xs text-gray-300 leading-relaxed">{highlight.transcriptText}</p>
-        </div>
+      <div className="flex items-center gap-3 mb-3 pl-8">
+        <Clock size={13} className="text-zinc-500 shrink-0" />
+        <span className="text-xs text-zinc-500 font-mono">
+          {highlight.startTime} → {highlight.endTime}
+        </span>
+        <span className="text-[11px] text-zinc-600 font-medium bg-zinc-800/80 px-2 py-0.5 rounded-md">
+          {highlight.durationSeconds}s
+        </span>
+      </div>
 
-        <div className="flex items-center gap-1.5 text-xs text-gray-400 mb-3">
-          <span>⏱️</span>
-          <span>
-            {startDisplay} → {endDisplay} ({highlight.durationSeconds}s)
-          </span>
-        </div>
+      <div className="pl-8 mb-4">
+        <TimelineBar start={0} end={highlight.durationSeconds} totalDuration={60} />
+      </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onAttach(highlight.id)}
-            className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-bold transition-colors ${
-              attachedFile
-                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                : 'bg-purple-700 hover:bg-purple-800 text-white'
-            }`}
-          >
-            <Mic size={14} />
-            {attachedFile || 'Attach MP3'}
-          </button>
+      <div className="flex items-center gap-2 pl-8">
+        <button
+          type="button"
+          onClick={() => onAttach(highlight.id)}
+          className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ${
+            attachedFile
+              ? 'bg-emerald-600/10 border-emerald-600/30 text-emerald-400 hover:bg-emerald-600/20'
+              : 'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
+          }`}
+        >
+          <Mic size={13} />
+          {attachedFile || 'Attach MP3'}
+        </button>
+        {attachedFile && (
           <button
             type="button"
             onClick={() => onClear(highlight.id)}
-            className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
+            className="p-2 rounded-lg text-zinc-600 hover:text-red-400 hover:bg-zinc-800 transition-colors"
           >
-            <X size={16} />
+            <X size={14} />
           </button>
-        </div>
+        )}
+        {isDone ? (
+          <button
+            type="button"
+            onClick={() => onOpenEditor && onOpenEditor(highlight.id)}
+            className="flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-[11px] font-bold transition-all ml-auto
+              bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-600/20"
+          >
+            <FileText size={13} />
+            Open Editor
+          </button>
+        ) : (
+        <button
+          type="button"
+          onClick={() => onDownload(highlight.id, highlight.startTime, highlight.endTime, highlight.title)}
+          disabled={isDl}
+          className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ml-auto ${
+            'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
+          } disabled:opacity-50 disabled:cursor-not-allowed`}
+        >
+          {isDl ? <LoaderCircle size={13} className="animate-spin" /> : <Download size={13} />}
+          {isDl && prog ? `${prog.percent}%` : isDl ? '...' : 'Download'}
+        </button>
+        )}
       </div>
+      {isDl && prog && (
+        <div className="mt-3 pl-8">
+          <div className="w-full h-1 bg-zinc-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-indigo-500 to-violet-500 rounded-full transition-all duration-300"
+              style={{ width: `${prog.percent}%` }}
+            />
+          </div>
+          <p className="text-[10px] text-zinc-500 mt-1 font-mono">{prog.message}</p>
+        </div>
+      )}
     </div>
   )
 }
 
 export default function HighlightSelectionPage() {
-  const [highlights, setHighlights] = useState(MOCK_HIGHLIGHTS)
-  const [captionEnabled, setCaptionEnabled] = useState(false)
-  const [hookEnabled, setHookEnabled] = useState(false)
+  const navigate = useNavigate()
+  const location = useLocation()
+  const { taskId: paramTaskId } = useParams()
+  const routeState = location.state
+
+  const [highlights, setHighlights] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [captionEnabled, setCaptionEnabled] = useState(true)
+  const [hookEnabled, setHookEnabled] = useState(true)
   const [attachedFiles, setAttachedFiles] = useState({})
+  const [isProcessing, setIsProcessing] = useState(false)
+  const [showConfirm, setShowConfirm] = useState(false)
+  const [downloadingClipId, setDownloadingClipId] = useState(null)
+  const [downloadProgress, setDownloadProgress] = useState({})
+  const [sessionDir, setSessionDir] = useState(routeState?.session_dir || '')
+  const [sourceUrl, setSourceUrl] = useState(routeState?.url || '')
 
-  function toggleHighlight(id) {
-    setHighlights((prev) =>
-      prev.map((h) => (h.id === id ? { ...h, checked: !h.checked } : h))
-    )
-  }
+  useEffect(() => {
+    const fetchHighlights = async () => {
+      const url = routeState?.url
+      // paramTaskId survives refresh (from URL). routeState is lost on refresh.
+      const sessionId = paramTaskId || (routeState?.session_dir ? true : null)
 
-  function selectAll() {
-    setHighlights((prev) => prev.map((h) => ({ ...h, checked: true })))
-  }
+      // Try route state first
+      if (routeState?.highlights?.length) {
+        setHighlights(routeState.highlights.map(mapHighlight))
+        setLoading(false); return
+      }
 
-  function deselectAll() {
-    setHighlights((prev) => prev.map((h) => ({ ...h, checked: false })))
-  }
+      // Fallback: load from session API (handles page refresh)
+      if (sessionId) {
+        try {
+          const { data } = await api.getSession(sessionId)
+          setHighlights((data.highlights || []).map(mapHighlight))
+          if (data.session_dir) setSessionDir(data.session_dir)
+          if (data.url) setSourceUrl(data.url)
+          setLoading(false); return
+        } catch { /* fall through to API */ }
+      }
 
-  function handleAttach(id) {
-    const name = prompt('Enter MP3 filename (mock):', `hook_audio_${id}.mp3`)
-    if (name) {
-      setAttachedFiles((prev) => ({ ...prev, [id]: name }))
+      if (!url) { setError('No YouTube URL provided.'); setLoading(false); return }
+      try {
+        setLoading(true)
+        const { data } = await api.findHighlights({ url, num_clips: routeState?.num_clips || 10, subtitle_language: routeState?.subtitle_language || 'id' })
+        const items = (data.highlights || []).map(mapHighlight)
+        setHighlights(items.length ? items : (routeState?.highlights || []))
+      } catch (err) { setError(err.response?.data?.detail || err.message || 'Failed to load highlights') }
+      finally { setLoading(false) }
     }
-  }
+    fetchHighlights()
+  }, [])
 
-  function handleClear(id) {
-    setAttachedFiles((prev) => {
-      const next = { ...prev }
-      delete next[id]
-      return next
-    })
+  const toggleHighlight = (id) => setHighlights((prev) => prev.map((h) => h.id === id ? { ...h, checked: !h.checked } : h))
+  const selectAll = () => setHighlights((prev) => prev.map((h) => ({ ...h, checked: true })))
+  const deselectAll = () => setHighlights((prev) => prev.map((h) => ({ ...h, checked: false })))
+  const fileInputRef = useRef(null)
+  const attachTargetRef = useRef(null)
+  const handleAttach = (id) => {
+    attachTargetRef.current = id
+    fileInputRef.current?.click()
   }
+  const handleFileSelected = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file || !attachTargetRef.current) return
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const resp = await fetch('http://localhost:8000/api/audio/upload', { method: 'POST', body: formData })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const data = await resp.json()
+      setAttachedFiles((prev) => ({ ...prev, [attachTargetRef.current]: data.path }))
+    } catch { /* silent */ }
+    e.target.value = ''
+  }
+  const handleClear = (id) => setAttachedFiles((prev) => { const n = { ...prev }; delete n[id]; return n })
+  const handleOpenEditor = (clipId) => {
+    const sessionId = paramTaskId || routeState?.session_dir?.split('/').pop() || ''
+    navigate(`/dashboard/studio/${sessionId}/edit/${clipId}`)
+  }
+  const handleDownloadClip = async (id, url, start, end, sessionDir, title) => {
+    // Prevent double download
+    const h = highlights.find(x => x.id === id)
+    if (!h || h.isDownloaded) return
+    setDownloadingClipId(id)
+    setDownloadProgress(prev => ({ ...prev, [id]: { percent: 0, message: 'Starting...' } }))
+    try {
+      const resp = await fetch('http://localhost:8000/api/clip/download-async', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, start_time: start, end_time: end, session_dir: sessionDir || '', title: title || '', clip_id: id }),
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const { task_id } = await resp.json()
 
-  function handleProcess() {
+      // Poll progress
+      let ok = true
+      let done = false
+      let mediaUrl = ''
+      while (!done) {
+        const { data } = await api.getStatus(task_id)
+        const pct = Math.round((data.progress || 0) * 100)
+        setDownloadProgress(prev => ({ ...prev, [id]: { percent: pct, message: data.message || '' } }))
+        if (data.status === 'done') {
+          const sid = paramTaskId || sessionDir?.split('/').pop() || ''
+          mediaUrl = data.media_url || (sid ? `/media/sessions/${sid}/download/${id}.mp4` : '')
+          if (mediaUrl) {
+            window.open(`http://localhost:8000${mediaUrl}`, '_blank')
+          }
+          ok = true; done = true
+        } else if (data.status === 'error') {
+          console.error('Download failed:', data.error)
+          ok = false; done = true
+        } else if (data.status === 'cancelled') {
+          ok = false; done = true
+        }
+          if (!done) await new Promise(r => setTimeout(r, 400))
+      }
+      if (ok) {
+        // Persist to backend — wait for response before updating UI
+        const sid = paramTaskId || sessionDir?.split('/').pop() || ''
+        if (sid && mediaUrl) {
+          try {
+            const patchResp = await fetch(`http://localhost:8000/api/sessions/${sid}/clips/${id}/status`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ is_downloaded: mediaUrl }),
+            })
+            if (!patchResp.ok) throw new Error(`HTTP ${patchResp.status}`)
+          } catch (e) {
+            console.warn('Failed to persist download status, fallback to local only:', e)
+          }
+        }
+        // Update local state
+        setHighlights(prev => prev.map(h => h.id === id ? { ...h, isDownloaded: mediaUrl || true } : h))
+      }
+    } catch (e) { console.error(e) }
+    finally { setDownloadingClipId(null); setDownloadProgress(prev => { const n = { ...prev }; delete n[id]; return n }) }
+  }
+  const handleProcessConfirmed = async () => {
+    setShowConfirm(false)
     const selected = highlights.filter((h) => h.checked)
-    const enhancements = []
-    if (captionEnabled) enhancements.push('Captions')
-    if (hookEnabled) enhancements.push('Hook Text')
-    alert(
-      `Processing ${selected.length} clip(s)\nEnhancements: ${enhancements.join(' + ') || 'None'}\n\n(Backend not connected — this is UI mock)`
-    )
+    if (!selected.length) { setError('Select at least one highlight'); return }
+    setError(''); setIsProcessing(true)
+    try {
+      const { data } = await api.processSelectedHighlights({
+        url: routeState?.url || '',
+        session_dir: routeState?.session_dir || '',
+        session_id: paramTaskId && paramTaskId !== 'new' ? paramTaskId : '',
+        selected_highlights: selected.map((h) => ({
+          start_time: h.startTime, end_time: h.endTime, title: h.title, hook_text: h.hookText,
+          description: h.description || '', virality_score: h.viralityScore, transcript_text: h.transcriptText,
+          custom_audio_path: attachedFiles[h.id] || '',
+        })), add_captions: captionEnabled, add_hook: hookEnabled,
+      })
+      // Navigate to processing page so user sees live progress bars
+      navigate(`/dashboard/studio/${data.task_id}/processing`)
+    } catch (err) { setError(err.response?.data?.detail || err.message || 'Failed to process') }
+    finally { setIsProcessing(false) }
   }
+
+  const selectedCount = highlights.filter((h) => h.checked).length
+
+  if (loading) return (
+    <div className="min-h-screen bg-zinc-950 text-gray-100 font-['Inter',sans-serif] flex items-center justify-center">
+      <div className="text-center"><LoaderCircle size={32} className="animate-spin text-indigo-500 mx-auto mb-3" /><p className="text-sm text-zinc-400">Finding highlights with AI...</p></div>
+    </div>
+  )
 
   return (
-    <div className="min-h-screen bg-gray-950 text-gray-100 font-['Inter',system-ui,sans-serif]">
-      <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6 lg:px-8">
-        {/* ── Header ── */}
-        <div className="mb-1">
-          <button
-            type="button"
-            className="inline-flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors mb-2"
-          >
-            <ArrowLeft size={18} />
-            <span className="font-medium">Back</span>
-          </button>
-          <h1 className="text-xl font-bold text-white sm:text-2xl">Select Highlights</h1>
-          <p className="text-sm text-gray-400 mt-0.5">
-            Select which highlights you want to process into short videos
-          </p>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2 text-[11px]">
-            <span className="text-gray-500 font-medium">Virality Score:</span>
-            <span className="text-emerald-500">🔥 7-10 High</span>
-            <span className="text-amber-500">⚡ 5-6 Medium</span>
-            <span className="text-red-400">📉 1-4 Low</span>
+    <div className="min-h-screen bg-zinc-950 text-gray-100 font-['Inter',sans-serif]">
+      {/* ── Sticky Glass Header ── */}
+      <header className="sticky top-0 z-30 bg-zinc-950/80 backdrop-blur-md border-b border-zinc-800/60">
+        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-4">
+            <button type="button" onClick={() => navigate(-1)} className="p-2 rounded-lg text-zinc-500 hover:text-white hover:bg-zinc-800 transition-colors">
+              <ArrowLeft size={18} />
+            </button>
+            <div>
+              <h1 className="text-lg font-bold text-white tracking-tight">Select Highlights</h1>
+              <p className="text-xs text-zinc-500 mt-0.5">Choose clips to process into short videos</p>
+            </div>
+          </div>
+
+          {/* ── Floating Enhancements ── */}
+          <div className="hidden md:flex items-center gap-4 bg-zinc-900/60 border border-zinc-800 rounded-xl px-4 py-2.5 backdrop-blur-sm">
+            <span className="text-[11px] font-medium text-zinc-500 uppercase tracking-wider">Enhance</span>
+            <button type="button" onClick={() => setCaptionEnabled(!captionEnabled)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${
+                captionEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+              }`}>
+              <MessageSquareText size={13} /> Captions
+            </button>
+            <button type="button" onClick={() => setHookEnabled(!hookEnabled)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${
+                hookEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+              }`}>
+              <Anchor size={13} /> Hook
+            </button>
           </div>
         </div>
+      </header>
 
-        {/* ── Enhancements Panel ── */}
-        <div className="bg-gray-800/80 rounded-xl border border-gray-700/60 mb-4">
-          <p className="px-4 pt-3 pb-1 text-xs font-bold text-gray-300 uppercase tracking-wider">
-            Enhancements
-          </p>
-          <ToggleSwitch
-            label="Add Captions"
-            icon={MessageSquareText}
-            checked={captionEnabled}
-            onChange={() => setCaptionEnabled((v) => !v)}
-          />
-          <div className="mx-4 border-t border-gray-700/40" />
-          <ToggleSwitch
-            label="Add Hook Text"
-            icon={Anchor}
-            checked={hookEnabled}
-            onChange={() => setHookEnabled((v) => !v)}
-          />
-        </div>
+      {/* ── Main Grid 30/70 — full viewport height ── */}
+      <div className="max-w-7xl mx-auto px-6 flex gap-6 h-[calc(100vh-4rem)]">
+        {/* Left Column 30% — Sticky Meta */}
+        <aside className="hidden md:block w-[30%] shrink-0 py-6">
+          <div className="sticky top-6 space-y-4">
+            <div className="bg-zinc-900/40 border border-zinc-800 rounded-xl p-5">
+              <h2 className="text-sm font-semibold text-white mb-1">Session Overview</h2>
+              <p className="text-xs text-zinc-500 mb-4">{highlights.length} highlights detected</p>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs"><span className="text-zinc-500">Selected</span><span className="font-medium text-white">{selectedCount}</span></div>
+                <div className="flex items-center justify-between text-xs"><span className="text-zinc-500">Duration range</span><span className="font-medium text-white">—</span></div>
+                <div className="flex items-center justify-between text-xs"><span className="text-zinc-500">Status</span><span className="text-emerald-500 font-medium">Ready</span></div>
+              </div>
+            </div>
 
-        {/* ── Highlights List ── */}
-        <div className="space-y-3 mb-4">
+            <div className="bg-zinc-900/40 border border-zinc-800 rounded-xl p-5">
+              <p className="text-[11px] font-medium text-zinc-500 uppercase tracking-wider mb-3">Virality Legend</p>
+              <div className="space-y-2">
+                {[{ s: '7-10', l: 'High', c: 'from-emerald-600 to-emerald-500' }, { s: '5-6', l: 'Medium', c: 'from-amber-600 to-amber-500' }, { s: '1-4', l: 'Low', c: 'from-red-600 to-red-500' }].map((i) => (
+                  <div key={i.l} className="flex items-center gap-2 text-xs">
+                    <span className={`inline-block w-3 h-3 rounded-full bg-gradient-to-r ${i.c}`} />
+                    <span className="text-zinc-400">{i.l}</span>
+                    <span className="text-zinc-600">{i.s}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Column 70% — Scrollable cards */}
+        <main className="flex-1 min-w-0 overflow-y-auto py-6 pb-28 space-y-4 scrollbar-thin scrollbar-thumb-zinc-800 scrollbar-track-transparent">
+          <input ref={fileInputRef} type="file" accept=".mp3,.wav,.m4a,.aac" className="hidden" onChange={handleFileSelected} />
+          {error && <p className="text-xs text-red-400 text-center mb-2">{error}</p>}
+
+          {/* Mobile enhancements bar */}
+          <div className="md:hidden flex items-center gap-3 bg-zinc-900/60 border border-zinc-800 rounded-xl px-4 py-2.5">
+            <span className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider">Enhance</span>
+            <button type="button" onClick={() => setCaptionEnabled(!captionEnabled)}
+              className={`px-2.5 py-1 rounded-lg text-[10px] font-medium border transition-all ${captionEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500'}`}>
+              Captions
+            </button>
+            <button type="button" onClick={() => setHookEnabled(!hookEnabled)}
+              className={`px-2.5 py-1 rounded-lg text-[10px] font-medium border transition-all ${hookEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500'}`}>
+              Hook
+            </button>
+          </div>
+
           {highlights.map((h, i) => (
             <HighlightCard
-              key={h.id}
-              highlight={h}
-              index={i}
-              onToggle={toggleHighlight}
-              onAttach={handleAttach}
-              onClear={handleClear}
+              key={h.id} highlight={h} index={i}
+              onToggle={toggleHighlight} onAttach={handleAttach} onClear={handleClear}
               attachedFile={attachedFiles[h.id] || null}
+              onDownload={(id, start, end, title) => handleDownloadClip(id, sourceUrl || routeState?.url || '', start, end, sessionDir, title || '')}
+              downloadingId={downloadingClipId}
+              downloadProgress={downloadProgress[h.id]}
+              onOpenEditor={handleOpenEditor}
             />
           ))}
-        </div>
 
-        {/* ── Bottom Action Bar ── */}
-        <div className="space-y-3 pb-6">
-          <div className="flex gap-3">
-            <button
-              type="button"
-              onClick={selectAll}
-              className="flex-1 py-2.5 px-4 rounded-lg text-sm font-semibold bg-gray-700 hover:bg-gray-600 text-gray-200 transition-colors"
-            >
-              ✓ Select All
-            </button>
-            <button
-              type="button"
-              onClick={deselectAll}
-              className="flex-1 py-2.5 px-4 rounded-lg text-sm font-semibold bg-gray-700 hover:bg-gray-600 text-gray-200 transition-colors"
-            >
-              ✕ Deselect All
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={handleProcess}
-            className="w-full py-3 px-4 rounded-xl text-sm font-bold bg-blue-600 hover:bg-blue-700 text-white transition-colors shadow-lg shadow-blue-600/20"
-          >
-            🎬 Process Selected Clips
+          {/* Spacer for floating bar */}
+          <div className="h-4" />
+        </main>
+      </div>
+
+      {/* ── Floating Action Bar ── */}
+      <div className="fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/80 backdrop-blur-md border-t border-zinc-800/60">
+        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center gap-3">
+          <button type="button" onClick={selectAll}
+            className="px-4 py-2 rounded-lg text-xs font-medium border border-zinc-700 text-zinc-300 hover:text-white hover:border-zinc-500 transition-all">
+            ✓ Select All
+          </button>
+          <button type="button" onClick={deselectAll}
+            className="px-4 py-2 rounded-lg text-xs font-medium border border-zinc-700 text-zinc-300 hover:text-white hover:border-zinc-500 transition-all">
+            ✕ Deselect All
+          </button>
+          <div className="flex-1" />
+          <span className="text-xs text-zinc-500">{selectedCount} of {highlights.length} selected</span>
+          <button type="button" onClick={() => setShowConfirm(true)} disabled={isProcessing || !selectedCount}
+            className="px-6 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 disabled:from-zinc-700 disabled:to-zinc-700 disabled:cursor-not-allowed text-white transition-all shadow-lg shadow-indigo-600/20 flex items-center gap-2">
+            {isProcessing ? <LoaderCircle size={14} className="animate-spin" /> : <Play size={14} />}
+            {isProcessing ? 'Processing...' : `Process (${selectedCount})`}
           </button>
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={showConfirm} title="Confirm Processing"
+        message="Are you sure you want to process the selected highlights? This will start video rendering for each selected clip."
+        confirmText={`Yes, Process (${selectedCount} clips)`}
+        onConfirm={handleProcessConfirmed} onCancel={() => setShowConfirm(false)} variant="indigo"
+      />
+
+      <style>{`
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+      `}</style>
     </div>
   )
 }

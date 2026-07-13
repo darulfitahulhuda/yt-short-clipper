@@ -100,31 +100,35 @@ class ConfigManager:
                 # Add default hook style settings if not exists (modern animation on)
                 if "hook_style" not in config:
                     config["hook_style"] = {
-                        "animation": "ken_burns+pop",
-                        "font_size": 0.054,
-                        "font_color": "#FFD700",
+                        "animation": "fade",
+                        "font": "Inter",
+                        "font_size": 42,
+                        "font_color": "#ffffff",
                         "bg_enabled": True,
-                        "bg_color": "#FFFFFF",
+                        "bg_color": "#000000",
+                        "bg_opacity": 0.55,
                         "corner_radius": 0,
                         "stroke_enabled": False,
                         "stroke_color": "#000000",
                         "position_x": 0.5,
-                        "position_y": 0.333,
+                        "position_y": 0.15,
                         "tts_speed": 1.0,
                     }
                 else:
                     # Backfill new sub-keys (e.g. animation) without overwriting user values
                     hs_defaults = {
-                        "animation": "ken_burns+pop",
-                        "font_size": 0.054,
-                        "font_color": "#FFD700",
+                        "animation": "fade",
+                        "font": "Inter",
+                        "font_size": 42,
+                        "font_color": "#ffffff",
                         "bg_enabled": True,
-                        "bg_color": "#FFFFFF",
+                        "bg_color": "#000000",
+                        "bg_opacity": 0.55,
                         "corner_radius": 0,
                         "stroke_enabled": False,
                         "stroke_color": "#000000",
                         "position_x": 0.5,
-                        "position_y": 0.333,
+                        "position_y": 0.15,
                         "tts_speed": 1.0,
                     }
                     for k, v in hs_defaults.items():
@@ -160,6 +164,10 @@ class ConfigManager:
                     }
                     for k, v in seo_defaults.items():
                         config["auto_seo"].setdefault(k, v)
+
+                # Add default export_both_versions if not exists
+                if "export_both_versions" not in config:
+                    config["export_both_versions"] = False
 
                 # Add default clip duration settings if not exists
                 if "clip_duration" not in config:
@@ -217,16 +225,18 @@ class ConfigManager:
                 "opacity": 0.7
             },
             "hook_style": {
-                "animation": "ken_burns+pop",
-                "font_size": 0.054,
-                "font_color": "#FFD700",
+                "animation": "fade",
+                "font": "Inter",
+                "font_size": 42,
+                "font_color": "#ffffff",
                 "bg_enabled": True,
-                "bg_color": "#FFFFFF",
+                "bg_color": "#000000",
+                "bg_opacity": 0.55,
                 "corner_radius": 0,
                 "stroke_enabled": False,
                 "stroke_color": "#000000",
                 "position_x": 0.5,
-                "position_y": 0.333,
+                "position_y": 0.15,
                 "tts_speed": 1.3,
             },
             "auto_seo": {
@@ -235,6 +245,7 @@ class ConfigManager:
                 "platform": "youtube",
                 "max_tags": 12,
             },
+            "export_both_versions": False,
             "advanced_tools": self._get_default_advanced_tools(),
             "clip_duration": {
                 "min": 30.0,

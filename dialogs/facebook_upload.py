@@ -226,7 +226,8 @@ class FacebookUploadDialog(ctk.CTkToplevel):
                     self.clip['title'],
                     self.clip['hook_text'],
                     self.model,
-                    self.temperature
+                    self.temperature,
+                    platform="facebook"
                 )
                 self.after(0, lambda: self.set_metadata(metadata))
             except Exception:

@@ -122,6 +122,18 @@ class ResultsPage(ctk.CTkFrame):
                 data_file = folder / "data.json"
                 master_file = folder / "master.mp4"
                 
+                if not (data_file.exists() and master_file.exists()):
+                    # Nested layout: search one level deeper (clip_NNN/timestamp-index/)
+                    for sub in sorted(folder.iterdir(), reverse=True):
+                        if sub.is_dir():
+                            master_file = sub / "master.mp4"
+                            data_file = sub / "data.json"
+                            if data_file.exists() and master_file.exists():
+                                folder = sub
+                                break
+                    else:
+                        continue
+                
                 if data_file.exists() and master_file.exists():
                     try:
                         with open(data_file, "r", encoding="utf-8") as f:

@@ -1,30 +1,41 @@
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import Layout from './components/Layout'
 import DashboardPage from './components/DashboardPage'
+import SessionBrowserPage from './components/SessionBrowserPage'
 import HighlightSelectionPage from './components/HighlightSelectionPage'
-import SettingsPage from './components/SettingsPage'
-import AdvancedToolsPage from './components/AdvancedToolsPage'
-import ManualClipPage from './components/ManualClipPage'
 import ProcessingPage from './components/ProcessingPage'
 import ResultsPage from './components/ResultsPage'
-import SessionBrowserPage from './components/SessionBrowserPage'
-import ContactPage from './components/ContactPage'
-import StatusPage from './components/StatusPage'
+import VideoStudioEditor from './components/VideoStudioEditor'
+import SettingsPage from './components/SettingsPage'
+import ManualClipPage from './components/ManualClipPage'
+import NotFoundPage from './components/NotFoundPage'
+import { RenderProvider } from './contexts/RenderContext'
+import RenderProgressToast from './components/RenderProgressToast'
 
 export default function App() {
   return (
     <BrowserRouter>
-      <Routes>
+      <RenderProvider>
+        <Routes>
         <Route path="/" element={<DashboardPage />} />
-        <Route path="/select-highlights" element={<HighlightSelectionPage />} />
+
+        <Route path="/dashboard" element={<Layout />}>
+          <Route index element={<DashboardPage />} />
+          <Route path="analyze" element={<ProcessingPage />} />
+          <Route path="library" element={<SessionBrowserPage />} />
+          <Route path="studio/:taskId/selection" element={<HighlightSelectionPage />} />
+          <Route path="studio/:taskId/processing" element={<ProcessingPage />} />
+          <Route path="studio/:taskId/results" element={<ResultsPage />} />
+          <Route path="studio/:sessionId/edit/:clipId" element={<VideoStudioEditor />} />
+          <Route path="studio/:sessionId/edit" element={<VideoStudioEditor />} />
+        </Route>
+
+        <Route path="/settings/manual" element={<ManualClipPage />} />
         <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/advanced-tools" element={<AdvancedToolsPage />} />
-        <Route path="/manual-clip" element={<ManualClipPage />} />
-        <Route path="/processing" element={<ProcessingPage />} />
-        <Route path="/results" element={<ResultsPage />} />
-        <Route path="/session-browser" element={<SessionBrowserPage />} />
-        <Route path="/contact" element={<ContactPage />} />
-        <Route path="/status" element={<StatusPage />} />
+        <Route path="*" element={<NotFoundPage />} />
       </Routes>
+      <RenderProgressToast />
+    </RenderProvider>
     </BrowserRouter>
   )
 }

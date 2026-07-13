@@ -233,7 +233,8 @@ class YouTubeUploadDialog(ctk.CTkToplevel):
                     self.clip['title'],
                     self.clip['hook_text'],
                     self.model,
-                    self.temperature
+                    self.temperature,
+                    platform="youtube"
                 )
                 self.after(0, lambda: self.set_metadata(metadata))
             except Exception as e:

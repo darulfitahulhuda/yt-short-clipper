@@ -317,7 +317,8 @@ class BatchYouTubeUploadDialog(ctk.CTkToplevel):
                         clip["title"],
                         clip.get("hook_text", ""),
                         self.model,
-                        self.temperature
+                        self.temperature,
+                        platform="youtube"
                     )
                     row["metadata"] = metadata
                 except Exception:

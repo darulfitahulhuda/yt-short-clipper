@@ -945,6 +945,8 @@ class YTShortClipperApp(ctk.CTk):
     
     def show_subtitle_loading(self):
         """Show loading state for subtitle selector"""
+        # Hide any previously-shown fallback UI so loading label is visible
+        self.whisper_fallback_frame.pack_forget()
         # Keep dropdown visible but show loading indicator
         self.subtitle_dropdown.configure(state="disabled")
         self.subtitle_loading.pack(fill="x", padx=(4, 8), pady=(4, 0))
@@ -1297,6 +1299,7 @@ class YTShortClipperApp(ctk.CTk):
                 watermark_settings=watermark_settings,
                 credit_watermark_settings=credit_watermark_settings,
                 hook_style_settings=hook_style_settings,
+                export_both_versions=self.config.get("export_both_versions", False),
                 face_tracking_mode=face_tracking_mode,
                 mediapipe_settings=mediapipe_settings,
                 ai_providers=self.config.get("ai_providers"),
@@ -1824,6 +1827,7 @@ class YTShortClipperApp(ctk.CTk):
                 watermark_settings=watermark_settings,
                 credit_watermark_settings=credit_watermark_settings,
                 hook_style_settings=hook_style_settings,
+                export_both_versions=self.config.get("export_both_versions", False),
                 face_tracking_mode=face_tracking_mode,
                 mediapipe_settings=mediapipe_settings,
                 ai_providers=self.config.get("ai_providers"),
@@ -1995,6 +1999,7 @@ class YTShortClipperApp(ctk.CTk):
                 watermark_settings=watermark_settings,
                 credit_watermark_settings=credit_watermark_settings,
                 hook_style_settings=hook_style_settings,
+                export_both_versions=self.config.get("export_both_versions", False),
                 face_tracking_mode=face_tracking_mode,
                 mediapipe_settings=mediapipe_settings,
                 ai_providers=self.config.get("ai_providers"),
@@ -2094,6 +2099,10 @@ class YTShortClipperApp(ctk.CTk):
     
     def update_clipping_progress(self, status: str, progress: float):
         """Update clipping progress from clipper_core"""
+        # Always update the progress bar with the raw progress value
+        # (caller computes overall progress correctly)
+        self.pages["clipping"].set_progress_value(progress)
+        
         # Parse status to extract clip number and title
         # Format: "Clip 1/3: Converting to portrait... (50%)"
         if "Clip " in status:
@@ -2110,15 +2119,13 @@ class YTShortClipperApp(ctk.CTk):
                 else:
                     title = title_part
                 
-                # Update UI
+                # Update clip counter text
                 self.pages["clipping"].update_progress(current, total, title)
-                self.pages["clipping"].update_status(status)
             except:
-                # Fallback: just update status
-                self.pages["clipping"].update_status(status)
-        else:
-            # Not a clip progress message, just update status
-            self.pages["clipping"].update_status(status)
+                pass
+        
+        # Always update status label and step indicators
+        self.pages["clipping"].update_status(status)
     
     def cancel_processing(self):
         if messagebox.askyesno("Cancel", "Are you sure you want to cancel?"):
@@ -2313,9 +2320,14 @@ class YTShortClipperApp(ctk.CTk):
         if not task or not task.video_path:
             messagebox.showerror("Error", "No video file for this clip")
             return
+        video = task.video_path
+        if task.folder:
+            hooked = task.folder / "master_hooked.mp4"
+            if hooked.exists():
+                video = hooked
         clip = {
             "folder": task.folder,
-            "video": task.video_path,
+            "video": video,
             "title": task.title,
             "hook_text": task.hook_text,
         }
@@ -2352,9 +2364,14 @@ class YTShortClipperApp(ctk.CTk):
         if not task or not task.video_path:
             messagebox.showerror("Error", "No video file for this clip")
             return
+        video = task.video_path
+        if task.folder:
+            hooked = task.folder / "master_hooked.mp4"
+            if hooked.exists():
+                video = hooked
         clip = {
             "folder": task.folder,
-            "video": task.video_path,
+            "video": video,
             "title": task.title,
             "hook_text": task.hook_text,
         }
@@ -2399,9 +2416,6 @@ class YTShortClipperApp(ctk.CTk):
                 data = {}
         else:
             data = {}
-        title = data.get("youtube_title") or data.get("title", "Untitled Clip")
-        description = data.get("youtube_description") or ""
-        tags = data.get("youtube_tags", [])
         privacy = self.config.get("youtube_privacy", "private")
 
         import threading
@@ -2412,11 +2426,14 @@ class YTShortClipperApp(ctk.CTk):
                 results = []
 
                 if platform == "youtube" or platform == "both":
+                    yt_title = data.get("youtube_title") or data.get("title", "Untitled Clip")
+                    yt_desc = data.get("youtube_description") or ""
+                    yt_tags = data.get("youtube_tags", [])
                     from youtube_uploader import YouTubeUploader
                     yt = YouTubeUploader()
                     if yt.is_configured() and yt.is_authenticated():
                         res = yt.upload_video(
-                            str(task.video_path), title, description, tags,
+                            str(task.video_path), yt_title, yt_desc, yt_tags,
                             privacy_status=privacy
                         )
                         uploaded_youtube = True
@@ -2425,10 +2442,12 @@ class YTShortClipperApp(ctk.CTk):
                         results.append("YouTube: not configured")
 
                 if platform == "facebook" or platform == "both":
+                    fb_title = data.get("facebook_title") or data.get("youtube_title") or data.get("title", "Untitled Clip")
+                    fb_desc = data.get("facebook_description") or data.get("youtube_description") or ""
                     from facebook_uploader import FacebookUploader
                     fb = FacebookUploader()
                     if fb.is_authenticated():
-                        res = fb.upload_reel(str(task.video_path), description or title)
+                        res = fb.upload_reel(str(task.video_path), fb_desc or fb_title)
                         uploaded_facebook = True
                         results.append(f"Facebook: OK")
                     else:
@@ -2465,16 +2484,19 @@ class YTShortClipperApp(ctk.CTk):
                 model = yt_config.get("model", self.config.get("model", "gpt-4.1"))
                 temperature = self.config.get("temperature", 1.0)
 
-                metadata = generate_seo_metadata(yt_client, title, hook_text, model, temperature)
+                yt_seo = generate_seo_metadata(yt_client, title, hook_text, model, temperature, platform="youtube")
+                fb_seo = generate_seo_metadata(yt_client, title, hook_text, model, temperature, platform="facebook")
 
-                data["youtube_title"] = metadata.get("title", title)
-                data["youtube_description"] = metadata.get("description", "")
-                data["youtube_tags"] = metadata.get("tags", [])
+                data["youtube_title"] = yt_seo.get("title", title)
+                data["youtube_description"] = yt_seo.get("description", "")
+                data["youtube_tags"] = yt_seo.get("tags", [])
+                data["facebook_title"] = fb_seo.get("title", title)
+                data["facebook_description"] = fb_seo.get("description", "")
                 with open(data_file, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
 
                 self.after(0, lambda t=title: messagebox.showinfo("SEO Generated",
-                    f"Title: {data.get('youtube_title', t)[:80]}"))
+                    f"YouTube: {data.get('youtube_title', t)[:60]}...\nFacebook: {data.get('facebook_title', t)[:60]}"))
             except Exception as e:
                 self.after(0, lambda msg=str(e): messagebox.showerror("SEO Failed", msg))
 
