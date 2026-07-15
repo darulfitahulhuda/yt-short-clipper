@@ -101,10 +101,17 @@ Return HANYA JSON, tanpa text lain."""
 
         metadata = json.loads(result)
 
+        # Normalise tags — LLM may return string or array
+        raw_tags = metadata.get("tags", [])
+        if isinstance(raw_tags, str):
+            raw_tags = [t.strip() for t in raw_tags.replace("#", "").replace(",", " ").split() if t.strip()]
+        elif isinstance(raw_tags, list):
+            raw_tags = [t.strip().lstrip("#") for t in raw_tags if t]
+
         # Validate lengths
         metadata["title"] = metadata.get("title", clip_title)[:100]
         metadata["description"] = metadata.get("description", "")[:5000]
-        metadata["tags"] = metadata.get("tags", [])[:15]
+        metadata["tags"] = raw_tags[:15]
 
         return metadata
 
@@ -121,3 +128,49 @@ Return HANYA JSON, tanpa text lain."""
             "description": f"{hook_text}\n\n#shorts #viral #fyp #podcast",
             "tags": ["shorts", "viral", "fyp", "podcast", "indonesia"],
         }
+
+
+def generate_seo_enriched(
+    client,
+    clip_title: str,
+    hook_text: str = "",
+    transcript_text: str = "",
+    model: str = "gpt-4.1",
+    temperature: float = 1.0,
+    platform: str = "youtube",
+    research_tags: bool = True,
+    max_tags: int = 12,
+    log_callback=None,
+) -> dict:
+    """Generate SEO metadata + enrich tags via HashtagResearcher.
+
+    Matches desktop auto-SEO pipeline exactly:
+      1. Base LLM metadata (title/description/tags) from generate_seo_metadata
+      2. Tag enrichment via HashtagResearcher (niche detection + AI trending suggestions)
+    """
+    metadata = generate_seo_metadata(client, clip_title, hook_text, model, temperature, platform)
+
+    if research_tags:
+        try:
+            from hashtag_researcher import HashtagResearcher, enrich_metadata
+
+            researcher = HashtagResearcher(
+                client=client,
+                model=model,
+                temperature=temperature,
+                log_callback=log_callback or (lambda m: None),
+            )
+            metadata = enrich_metadata(
+                metadata,
+                researcher,
+                clip_title=clip_title,
+                hook_text=hook_text,
+                transcript_text=transcript_text,
+                platform=platform,
+                max_tags=max_tags,
+                use_ai=True,
+            )
+        except Exception:
+            pass  # fallback — metadata already has LLM base tags
+
+    return metadata

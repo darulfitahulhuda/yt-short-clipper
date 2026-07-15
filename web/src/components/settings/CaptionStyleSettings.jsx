@@ -28,7 +28,7 @@ function chunkWords(words, size) {
   return result
 }
 
-function CaptionPreview({ font, fontSize, color, bgColor, bgOpacity, chunkSize = 4, animation = 'typewriter' }) {
+function CaptionPreview({ font, fontSize, color, bgColor, bgOpacity, chunkSize = 4, animation = 'typewriter', bgImage }) {
   const [chunkIdx, setChunkIdx] = useState(0)
   const timerRef = useRef(null)
 
@@ -84,8 +84,14 @@ function CaptionPreview({ font, fontSize, color, bgColor, bgOpacity, chunkSize =
       className="aspect-[9/16] w-full bg-zinc-950 border-2 border-zinc-800 rounded-2xl relative overflow-hidden shadow-2xl select-none"
       style={{ containerType: 'inline-size' }}
     >
-      <div className="absolute inset-0 bg-gradient-to-br from-zinc-800/40 via-zinc-900/60 to-black" />
-      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+      {/* Background image overlay (debug only, not sent to backend) */}
+      {bgImage && (
+        <div className="absolute inset-0 z-0">
+          <img src={bgImage} alt="preview bg" className="w-full h-full object-cover" />
+        </div>
+      )}
+      <div className="absolute inset-0 bg-gradient-to-br from-zinc-800/40 via-zinc-900/60 to-black z-[1]" />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent z-[1]" />
 
       {/* Caption di bottom tengah */}
       <div className="absolute bottom-[15%] left-1/2 z-10 pointer-events-none" style={{ transform: 'translateX(-50%)' }}>
@@ -133,6 +139,28 @@ export default function CaptionStyleSettings({ onSave, saving, initialData }) {
   const [timingOffset, setTimingOffset] = useState(0.0)
   const [posX, setPosX] = useState(0.5)
   const [posY, setPosY] = useState(0.85)
+  const [bgImage, setBgImage] = useState(() => {
+    try { return localStorage.getItem('cs_debug_bg_image') || '' } catch { return '' }
+  })
+  const fileInputRef = useRef(null)
+
+  // Auto-save debug background to localStorage (not sent to backend)
+  useEffect(() => {
+    try { localStorage.setItem('cs_debug_bg_image', bgImage) } catch { /* noop */ }
+  }, [bgImage])
+
+  function handleBgFile(e) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => setBgImage(reader.result)
+    reader.readAsDataURL(file)
+  }
+
+  function handleBgUrl(e) {
+    const val = e.target.value.trim()
+    setBgImage(val || '')
+  }
 
   useEffect(() => {
     if (!initialData) return
@@ -254,7 +282,39 @@ export default function CaptionStyleSettings({ onSave, saving, initialData }) {
           {/* Right: Live Preview */}
           <div className="w-full max-w-[320px] shrink-0 mx-auto xl:mx-0">
             <label className="block text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Live Preview</label>
-            <CaptionPreview font={font} fontSize={fontSize} color={color} bgColor={bgColor} bgOpacity={bgOpacity} chunkSize={chunkSize} animation={animation} />
+            {/* Debug background image (localStorage, not sent to backend) */}
+            <div className="mb-2 space-y-1.5">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Paste image URL (debug only)…"
+                  value={bgImage?.startsWith('data:') ? '' : (bgImage || '')}
+                  onChange={handleBgUrl}
+                  className="flex-1 h-7 px-2 rounded-md bg-zinc-800 border border-zinc-700 text-[10px] text-zinc-300 placeholder:text-zinc-600"
+                />
+                <span className="text-[9px] text-zinc-600">or</span>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="shrink-0 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] text-zinc-300"
+                >📁 File</button>
+                {bgImage && (
+                  <button
+                    type="button"
+                    onClick={() => setBgImage('')}
+                    className="shrink-0 px-1.5 py-1 rounded-md bg-zinc-800 hover:bg-red-800 border border-zinc-700 text-[10px] text-zinc-400"
+                  >✕</button>
+                )}
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleBgFile}
+              />
+            </div>
+            <CaptionPreview font={font} fontSize={fontSize} color={color} bgColor={bgColor} bgOpacity={bgOpacity} chunkSize={chunkSize} animation={animation} bgImage={bgImage} />
           </div>
         </div>
       </Card>

@@ -115,6 +115,9 @@ class SelectedHighlightItem(BaseModel):
     virality_score: float = 5.0
     transcript_text: str = ""
     custom_audio_path: str = ""
+    id: str = ""
+    pan_segments: list[dict] = Field(default_factory=list)
+    speaker_segments: list[dict] = Field(default_factory=list)
 
 
 class HighlightProcessRequest(BaseModel):
@@ -187,14 +190,28 @@ class SEODataItem(BaseModel):
 
 class SEORequest(BaseModel):
     clip_data: SEODataItem
+    session_id: str = ""
+    clip_id: str = ""
     model: str = "gpt-4.1"
     temperature: float = 1.0
+    platform: str = "youtube"
+    research_tags: bool = True
+    max_tags: int = 12
 
 
 class SEOBatchRequest(BaseModel):
     clips: list[SEODataItem]
     model: str = "gpt-4.1"
     temperature: float = 1.0
+    platform: str = "youtube"
+    research_tags: bool = True
+    max_tags: int = 12
+
+
+class SEOSaveRequest(BaseModel):
+    youtube_title: str = ""
+    youtube_description: str = ""
+    youtube_tags: list[str] = Field(default_factory=list)
 
 
 # ── Clip Download ──

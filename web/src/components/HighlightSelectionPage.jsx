@@ -65,7 +65,7 @@ function TimelineBar({ start, end, totalDuration }) {
 function HighlightCard({ highlight, onToggle, onAttach, onClear, attachedFile, onDownload, downloadingId, downloadProgress, onOpenEditor }) {
   const [expanded, setExpanded] = useState(false)
   const prog = downloadProgress
-  const isDl = downloadingId === highlight.id
+  const isDl = downloadingId?.has?.(highlight.id)
   const isDone = highlight.isDownloaded
 
   return (
@@ -143,11 +143,10 @@ function HighlightCard({ highlight, onToggle, onAttach, onClear, attachedFile, o
         <button
           type="button"
           onClick={() => onAttach(highlight.id)}
-          className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ${
-            attachedFile
-              ? 'bg-emerald-600/10 border-emerald-600/30 text-emerald-400 hover:bg-emerald-600/20'
-              : 'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
-          }`}
+          className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ${attachedFile
+            ? 'bg-emerald-600/10 border-emerald-600/30 text-emerald-400 hover:bg-emerald-600/20'
+            : 'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
+            }`}
         >
           <Mic size={13} />
           {attachedFile || 'Attach MP3'}
@@ -172,17 +171,16 @@ function HighlightCard({ highlight, onToggle, onAttach, onClear, attachedFile, o
             Open Editor
           </button>
         ) : (
-        <button
-          type="button"
-          onClick={() => onDownload(highlight.id, highlight.startTime, highlight.endTime, highlight.title)}
-          disabled={isDl}
-          className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ml-auto ${
-            'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
-          } disabled:opacity-50 disabled:cursor-not-allowed`}
-        >
-          {isDl ? <LoaderCircle size={13} className="animate-spin" /> : <Download size={13} />}
-          {isDl && prog ? `${prog.percent}%` : isDl ? '...' : 'Download'}
-        </button>
+          <button
+            type="button"
+            onClick={() => onDownload(highlight.id, highlight.startTime, highlight.endTime, highlight.title)}
+            disabled={isDl}
+            className={`flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-[11px] font-semibold transition-all border ml-auto ${'border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800/50'
+              } disabled:opacity-50 disabled:cursor-not-allowed`}
+          >
+            {isDl ? <LoaderCircle size={13} className="animate-spin" /> : <Download size={13} />}
+            {isDl && prog ? `${prog.percent}%` : isDl ? '...' : 'Download'}
+          </button>
         )}
       </div>
       {isDl && prog && (
@@ -214,7 +212,7 @@ export default function HighlightSelectionPage() {
   const [attachedFiles, setAttachedFiles] = useState({})
   const [isProcessing, setIsProcessing] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
-  const [downloadingClipId, setDownloadingClipId] = useState(null)
+  const [downloadingClipIds, setDownloadingClipIds] = useState(new Set())
   const [downloadProgress, setDownloadProgress] = useState({})
   const [sessionDir, setSessionDir] = useState(routeState?.session_dir || '')
   const [sourceUrl, setSourceUrl] = useState(routeState?.url || '')
@@ -285,7 +283,7 @@ export default function HighlightSelectionPage() {
     // Prevent double download
     const h = highlights.find(x => x.id === id)
     if (!h || h.isDownloaded) return
-    setDownloadingClipId(id)
+    setDownloadingClipIds(prev => new Set(prev).add(id))
     setDownloadProgress(prev => ({ ...prev, [id]: { percent: 0, message: 'Starting...' } }))
     try {
       const resp = await fetch('http://localhost:8000/api/clip/download-async', {
@@ -317,7 +315,7 @@ export default function HighlightSelectionPage() {
         } else if (data.status === 'cancelled') {
           ok = false; done = true
         }
-          if (!done) await new Promise(r => setTimeout(r, 400))
+        if (!done) await new Promise(r => setTimeout(r, 400))
       }
       if (ok) {
         // Persist to backend — wait for response before updating UI
@@ -338,7 +336,7 @@ export default function HighlightSelectionPage() {
         setHighlights(prev => prev.map(h => h.id === id ? { ...h, isDownloaded: mediaUrl || true } : h))
       }
     } catch (e) { console.error(e) }
-    finally { setDownloadingClipId(null); setDownloadProgress(prev => { const n = { ...prev }; delete n[id]; return n }) }
+    finally { setDownloadingClipIds(prev => { const n = new Set(prev); n.delete(id); return n }); setDownloadProgress(prev => { const n = { ...prev }; delete n[id]; return n }) }
   }
   const handleProcessConfirmed = async () => {
     setShowConfirm(false)
@@ -351,9 +349,12 @@ export default function HighlightSelectionPage() {
         session_dir: routeState?.session_dir || '',
         session_id: paramTaskId && paramTaskId !== 'new' ? paramTaskId : '',
         selected_highlights: selected.map((h) => ({
+          id: h.id,
           start_time: h.startTime, end_time: h.endTime, title: h.title, hook_text: h.hookText,
           description: h.description || '', virality_score: h.viralityScore, transcript_text: h.transcriptText,
           custom_audio_path: attachedFiles[h.id] || '',
+          pan_segments: h.panSegments || [],
+          speaker_segments: h.speakerSegments || [],
         })), add_captions: captionEnabled, add_hook: hookEnabled,
       })
       // Navigate to processing page so user sees live progress bars
@@ -389,15 +390,13 @@ export default function HighlightSelectionPage() {
           <div className="hidden md:flex items-center gap-4 bg-zinc-900/60 border border-zinc-800 rounded-xl px-4 py-2.5 backdrop-blur-sm">
             <span className="text-[11px] font-medium text-zinc-500 uppercase tracking-wider">Enhance</span>
             <button type="button" onClick={() => setCaptionEnabled(!captionEnabled)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${
-                captionEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
-              }`}>
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${captionEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                }`}>
               <MessageSquareText size={13} /> Captions
             </button>
             <button type="button" onClick={() => setHookEnabled(!hookEnabled)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${
-                hookEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
-              }`}>
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all border ${hookEnabled ? 'bg-indigo-600/20 border-indigo-600/40 text-indigo-400' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                }`}>
               <Anchor size={13} /> Hook
             </button>
           </div>
@@ -458,7 +457,7 @@ export default function HighlightSelectionPage() {
               onToggle={toggleHighlight} onAttach={handleAttach} onClear={handleClear}
               attachedFile={attachedFiles[h.id] || null}
               onDownload={(id, start, end, title) => handleDownloadClip(id, sourceUrl || routeState?.url || '', start, end, sessionDir, title || '')}
-              downloadingId={downloadingClipId}
+              downloadingId={downloadingClipIds}
               downloadProgress={downloadProgress[h.id]}
               onOpenEditor={handleOpenEditor}
             />

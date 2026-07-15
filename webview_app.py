@@ -121,7 +121,7 @@ class WebAPI:
         watermark_settings = cfg.get("watermark", {"enabled": False})
         credit_watermark_settings = cfg.get("credit_watermark", {"enabled": False})
         hook_style_settings = cfg.get("hook_style", {})
-        face_tracking_mode = cfg.get("face_tracking_mode", "opencv")
+        face_tracking_mode = cfg.get("face_tracking_mode", "mediapipe")
         mediapipe_settings = cfg.get("mediapipe_settings", {
             "lip_activity_threshold": 0.15,
             "switch_threshold": 0.3,

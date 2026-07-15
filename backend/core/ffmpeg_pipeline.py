@@ -6,6 +6,7 @@ progress tracking, and anti-shadowban fingerprint scrambling.
 from __future__ import annotations
 
 import json
+import math
 import logging
 import re
 import shutil
@@ -293,6 +294,10 @@ def _build_ass_events(blocks: list[dict], trim_start: float, caption_font: str,
     )
 
     events: list[str] = []
+
+    # Sort by start time to fix Whisper hallucinations (out-of-order timestamps)
+    blocks = sorted(blocks, key=lambda x: x.get("start", 0))
+
     n = len(blocks)
     for i in range(n):
         b = blocks[i]
@@ -306,18 +311,21 @@ def _build_ass_events(blocks: list[dict], trim_start: float, caption_font: str,
         if raw_end <= 0:
             continue
 
+        # 1. Gunakan waktu start dan end murni dari data JSON
         adj_start = max(0.0, raw_start)
+        adj_end = raw_end
 
-        # Strict lookahead: end = next_word_start - 0.01s
+        # 2. Rem Darurat: Hanya potong waktu 'end' JIKA menabrak kata berikutnya (mencegah teks menumpuk/stacking)
         if i + 1 < n:
             next_start = blocks[i + 1].get("start", 0) - trim_start
-            adj_end = next_start - 0.01
-        else:
-            adj_end = raw_end
+            next_start = max(0.0, next_start)
 
-        # Max 2.0s, min 0.1s
-        adj_end = min(adj_end, adj_start + 2.0)
-        adj_end = max(adj_end, adj_start + 0.1)
+            if adj_end >= next_start:
+                # Potong tepat sebelum kata berikutnya muncul
+                adj_end = next_start - 0.01
+
+        # 3. Pastikan tidak ada durasi negatif atau 0 detik akibat error AI (minimal 0.05 detik agar FFmpeg tidak crash)
+        adj_end = max(adj_end, adj_start + 0.05)
 
         safe = text.replace("{", "\\{").replace("}", "\\}")
 
@@ -331,6 +339,174 @@ def _build_ass_events(blocks: list[dict], trim_start: float, caption_font: str,
         )
 
     return ass_header, events
+
+
+
+# ── Hook PNG renderer (PIL — pixel-accurate, matches CSS preview) ──
+
+# Bundled bold fonts used as fallback when config font_path is stale/missing.
+_BUNDLED_FONT_DIRS = [
+    PROJECT_ROOT / "backend" / "_fonts",
+    PROJECT_ROOT / "assets" / "fonts",
+]
+
+
+def _resolve_font_file(font_name: str, font_path: str) -> Path | None:
+    """Resolve a usable TTF/OTF path.
+
+    Priority:
+      1. Explicit font_path if it exists on disk.
+      2. Bundled font matching the requested family name.
+      3. Any bundled font as last resort.
+    """
+    if font_path and Path(font_path).exists():
+        return Path(font_path)
+
+    fn = (font_name or "").lower().replace(" ", "")
+    for d in _BUNDLED_FONT_DIRS:
+        if not d.exists():
+            continue
+        for f in d.iterdir():
+            base = f.stem.lower().replace(" ", "")
+            # Match by family token (e.g. "montserratblack" in "montserrat-black")
+            if fn and fn in base:
+                return f
+            # Loose match: requested name contains the file base
+            if base and base in fn:
+                return f
+    # Last resort: first bundled ttf
+    for d in _BUNDLED_FONT_DIRS:
+        if d.exists():
+            for f in d.iterdir():
+                if f.suffix.lower() in (".ttf", ".otf"):
+                    return f
+    return None
+
+
+def _hex_rgb(h: str) -> tuple[int, int, int]:
+    h = (h or "#ffffff").lstrip("#")
+    if len(h) == 6:
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return (255, 255, 255)
+
+
+def render_hook_overlay_png(
+    hook_text: str,
+    hs_raw: dict,
+    out_path: Path,
+) -> tuple[Path, int, int] | None:
+    """Render hook text to a transparent PNG using PIL.
+
+    Returns (path, width, height) or None if rendering fails (caller falls
+    back to drawtext).
+
+    Why PIL instead of drawtext:
+      - drawtext cannot measure rendered glyph width, so char-count wrapping
+        drifts and overflows the 1080px frame on bold fonts (Montserrat Black
+        averages 0.69× font-size per glyph, not the 0.55× heuristic).
+      - PIL measures exact pixel width via font.getlength(), wraps to 90% of
+        1080px (parity with the CSS preview's maxWidth: 90%), and draws one
+        unified background box around the whole block — matching the preview.
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception as e:
+        logger.warning("PIL unavailable, hook falls back to drawtext: %s", e)
+        return None
+
+    text = (hook_text or "").strip()
+    if not text:
+        return None
+
+    font_name = hs_raw.get("font", "") or hs_raw.get("font_name", "")
+    font_path_cfg = hs_raw.get("font_path", "")
+    font_file = _resolve_font_file(font_name, font_path_cfg)
+    if not font_file:
+        logger.warning("No font file resolved for hook (font=%r), fallback to drawtext", font_name)
+        return None
+
+    # Fontsize 1:1 with frontend (px on 1080-canvas).
+    fontsize = max(14, min(200, int(hs_raw.get("font_size", 90))))
+    try:
+        font = ImageFont.truetype(str(font_file), fontsize)
+    except Exception as e:
+        logger.warning("Font load failed (%s): %s", font_file, e)
+        return None
+
+    # ── Pixel-accurate wrapping to 90% of 1080px ──
+    max_width_px = 1080 * 0.6
+    line_height = int(fontsize * 1.4)
+
+    wrapped: list[str] = []
+    for raw_line in text.split("\n"):
+        words = raw_line.split(" ")
+        cur = ""
+        for w in words:
+            trial = w if not cur else f"{cur} {w}"
+            if font.getlength(trial) <= max_width_px or not cur:
+                cur = trial
+            else:
+                wrapped.append(cur)
+                cur = w
+        wrapped.append(cur)
+    # Hard-break any single word still exceeding max width
+    final_lines: list[str] = []
+    for ln in wrapped:
+        if font.getlength(ln) <= max_width_px:
+            final_lines.append(ln)
+        else:
+            # Greedy char split
+            buf = ""
+            for ch in ln:
+                if font.getlength(buf + ch) <= max_width_px:
+                    buf += ch
+                else:
+                    if buf:
+                        final_lines.append(buf)
+                    buf = ch
+            if buf:
+                final_lines.append(buf)
+
+    if not final_lines:
+        return None
+
+    # ── Measure block ──
+    line_widths = [font.getlength(ln) for ln in final_lines]
+    text_block_w = int(math.ceil(max(line_widths)))
+    text_block_h = line_height * len(final_lines)
+
+    # ── Box geometry (mirrors frontend: padding + one unified box) ──
+    bg_enabled = hs_raw.get("bg_enabled", True)
+    pad_x = int(fontsize * 0.35)
+    pad_y = int(fontsize * 0.22)
+    box_w = text_block_w + pad_x * 2
+    box_h = text_block_h + pad_y * 2
+
+    img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    if bg_enabled:
+        bg_rgb = _hex_rgb(hs_raw.get("bg_color", "#000000"))
+        bg_alpha = int(max(0.0, min(1.0, float(hs_raw.get("bg_opacity", 0.6)))) * 255)
+        draw.rectangle([0, 0, box_w - 1, box_h - 1], fill=bg_rgb + (bg_alpha,))
+
+    # ── Stroke (outline) — drawn per-glyph via stroke_width ──
+    text_rgb = _hex_rgb(hs_raw.get("font_color", "#ffffff"))
+    stroke_enabled = hs_raw.get("stroke_enabled", False)
+    stroke_w = max(1, int(fontsize * 0.06)) if stroke_enabled else 0
+    stroke_rgb = _hex_rgb(hs_raw.get("stroke_color", "#000000")) if stroke_enabled else (0, 0, 0)
+
+    for i, ln in enumerate(final_lines):
+        lw = font.getlength(ln)
+        x = (box_w - lw) / 2  # centered
+        y = pad_y + i * line_height - int(fontsize * 0.12)  # baseline-ish nudge
+        draw.text((x, y), ln, font=font, fill=text_rgb + (255,),
+                  stroke_width=stroke_w, stroke_fill=stroke_rgb + (255,))
+
+    img.save(str(out_path), "PNG")
+    logger.info("Hook PNG rendered: %dx%d, %d lines, font=%s size=%d",
+                box_w, box_h, len(final_lines), font_file.name, fontsize)
+    return out_path, box_w, box_h
 
 
 # ── Main render pipeline ──
@@ -475,9 +651,9 @@ def build_trim_render_pipeline(
         elif req.aspect_ratio == "9:16":
             filters.append(f"crop={crop_width}:ih:(iw-crop_width)/2:0")
 
-        # ── Hook text drawtext ──
+        # ── Hook text overlay (PNG via PIL — pixel-accurate, matches preview) ──
+        hook_png_path: Path | None = None
         if req.hook_text.strip():
-            hook_escaped = req.hook_text.replace(":", r"\:").replace("'", r"\'").replace(",", r"\,")
             hook_duration = max(5.0, total_main_dur)
 
             # Prefer payload hook_settings; fall back to config
@@ -485,27 +661,6 @@ def build_trim_render_pipeline(
                 hs_raw = req.hook_settings.model_dump() if hasattr(req.hook_settings, "model_dump") else req.hook_settings
             else:
                 hs_raw = read_config().get("hook_style", {})
-
-            # Fontsize 1:1 with frontend (px on 1080-canvas); allow full range
-            fontsize = max(14, min(200, int(hs_raw.get("font_size", 90))))
-            fc = hs_raw.get("font_color", "#ffffff").lstrip("#")
-
-            # Background box (independent of stroke — mirrors frontend toggles)
-            bg_enabled = hs_raw.get("bg_enabled", True)
-            if bg_enabled:
-                bg_hex = hs_raw.get("bg_color", "#000000").lstrip("#")
-                bg_opacity = float(hs_raw.get("bg_opacity", 0.6))
-                box_str = f":box=1:boxcolor=#{bg_hex}@{bg_opacity:.2f}:boxborderw=12"
-            else:
-                box_str = ":box=0"
-
-            # Stroke / outline — frontend stroke_enabled maps to drawtext borderw
-            stroke_enabled = hs_raw.get("stroke_enabled", False)
-            if stroke_enabled:
-                sc_hex = hs_raw.get("stroke_color", "#000000").lstrip("#")
-                stroke_str = f":borderw=6:bordercolor=#{sc_hex}"
-            else:
-                stroke_str = ":borderw=0"
 
             # Studio editor overrides take priority; otherwise use style position
             if req.hook_position_x != 50.0 or req.hook_position_y != 15.0:
@@ -515,22 +670,84 @@ def build_trim_render_pipeline(
                 pos_x_pct = float(hs_raw.get("position_x", 0.5)) * 100
                 pos_y_pct = float(hs_raw.get("position_y", 0.15)) * 100
 
-            fontfile_opt = f":fontfile={hs_raw.get('font_path', '')}" if hs_raw.get("font_path") else ""
+            # Try PIL PNG renderer first (pixel-accurate wrap + unified box).
+            hook_png = render_dir / f"{clip_id}_hook.png"
+            rendered = render_hook_overlay_png(req.hook_text, hs_raw, hook_png)
+            if rendered is not None:
+                hook_png_path, png_w, png_h = rendered
+                temp_files.append(hook_png_path)
+                # Register as 2nd input; overlay centered at (posX, posY).
+                hook_input_idx = 1  # input 0 = source; hook is added before any trending audio
+                # Compute top-left so the PNG center lands at (1080*posX, 1920*posY).
+                ov_x = max(0, int(1080 * pos_x_pct / 100 - png_w / 2))
+                ov_y = max(0, int(1920 * pos_y_pct / 100 - png_h / 2))
+                # Clamp inside frame
+                ov_x = min(ov_x, max(0, 1080 - png_w))
+                ov_y = min(ov_y, max(0, 1920 - png_h))
+                hook_overlay_spec = (
+                    hook_input_idx,
+                    f"overlay=x={ov_x}:y={ov_y}"
+                    f":enable='between(t,0,{hook_duration:.1f})'",
+                )
+            else:
+                # ── Fallback: drawtext path (only if PIL/font unavailable) ──
+                import textwrap
+                fontsize = max(14, min(200, int(hs_raw.get("font_size", 90))))
+                font_size_safe = max(20, fontsize)
+                max_width_px = 1080 * 0.85
+                # Bumped 0.55 → 0.72 to better match bold/black font metrics
+                # (Montserrat Black ≈ 0.69×). Still approximate; PIL path is preferred.
+                avg_char_width = font_size_safe * 0.72
+                max_chars = max(10, int(max_width_px / avg_char_width))
 
-            # Position: center the box at (posX, posY) — matches the frontend's
-            # translate(-50%, -50%) anchor. drawtext x/y is top-left, so subtract
-            # half the text dimensions.
-            filters.append(
-                f"drawtext=text='{hook_escaped}'"
-                f":fontsize={fontsize}"
-                f":fontcolor=#{fc}"
-                f"{fontfile_opt}"
-                f"{box_str}"
-                f"{stroke_str}"
-                f":x=w*{pos_x_pct / 100:.3f}-text_w/2"
-                f":y=h*{pos_y_pct / 100:.3f}-text_h/2"
-                f":enable='between(t,0,{hook_duration:.1f})'"
-            )
+                wrapped_lines = []
+                for line in req.hook_text.strip().split('\n'):
+                    if len(line) > max_chars:
+                        wrapped_lines.extend(textwrap.wrap(line, width=max_chars))
+                    else:
+                        wrapped_lines.append(line)
+
+                fc = hs_raw.get("font_color", "#ffffff").lstrip("#")
+                bg_enabled = hs_raw.get("bg_enabled", True)
+                if bg_enabled:
+                    bg_hex = hs_raw.get("bg_color", "#000000").lstrip("#")
+                    bg_opacity = float(hs_raw.get("bg_opacity", 0.6))
+                    box_str = f":box=1:boxcolor=#{bg_hex}@{bg_opacity:.2f}:boxborderw=12"
+                else:
+                    box_str = ":box=0"
+
+                stroke_enabled = hs_raw.get("stroke_enabled", False)
+                if stroke_enabled:
+                    sc_hex = hs_raw.get("stroke_color", "#000000").lstrip("#")
+                    stroke_str = f":borderw=6:bordercolor=#{sc_hex}"
+                else:
+                    stroke_str = ":borderw=0"
+
+                fontfile_opt = f":fontfile={hs_raw.get('font_path', '')}" if hs_raw.get("font_path") else ""
+
+                def _esc(t):
+                    return t.replace(":", r"\:").replace("'", r"\'").replace(",", r"\,")
+
+                line_height = int(fontsize * 1.4)
+                total_lines = len(wrapped_lines)
+                block_h = total_lines * line_height
+                base_y = f"h*{pos_y_pct / 100:.3f}-{block_h // 2}"
+
+                for idx, line_text in enumerate(wrapped_lines):
+                    line_esc = _esc(line_text)
+                    y_expr = base_y if idx == 0 else f"{base_y}+{idx * line_height}"
+                    filters.append(
+                        f"drawtext=text='{line_esc}'"
+                        f":fontsize={fontsize}"
+                        f":fontcolor=#{fc}"
+                        f"{fontfile_opt}"
+                        f"{box_str}"
+                        f"{stroke_str}"
+                        f":x=w*{pos_x_pct / 100:.3f}-text_w/2"
+                        f":y={y_expr}"
+                        f":enable='between(t,0,{hook_duration:.1f})'"
+                    )
+                hook_overlay_spec = None
 
         # ── Credit watermark ──
         credit_cfg = read_config().get("credit_watermark", {})
@@ -566,12 +783,15 @@ def build_trim_render_pipeline(
             if ai_blocks and isinstance(ai_blocks, list) and len(ai_blocks):
                 ai_srt = render_dir / f"{clip_id}_ai.srt"
                 lines = []
-                for i, b in enumerate(ai_blocks):
-                    start_s = b.get("start", 0)
-                    end_s = b.get("end", start_s + 1)
-                    lines.append(str(i + 1))
+                chunk_size = 1  # group words like processing pipeline
+                chunks = [ai_blocks[i:i + chunk_size] for i in range(0, len(ai_blocks), chunk_size)]
+                for ci, chunk in enumerate(chunks):
+                    start_s = chunk[0].get("start", 0)
+                    end_s = chunk[-1].get("end", chunk[-1].get("start", start_s) + 1)
+                    chunk_text = " ".join(b.get("text", "").strip() for b in chunk)
+                    lines.append(str(ci + 1))
                     lines.append(f"{_fmt_srt(start_s)} --> {_fmt_srt(end_s)}")
-                    lines.append(b.get("text", ""))
+                    lines.append(chunk_text)
                     lines.append("")
                 ai_srt.write_text("\n".join(lines), encoding="utf-8")
                 sub_path = ai_srt
@@ -619,8 +839,14 @@ def build_trim_render_pipeline(
         vol = max(0.0, min(1.0, float(req.trending_audio_volume)))
         vfilters = ",".join(filters)
 
+        # Hook PNG becomes input 1 when rendered; trending audio shifts to 2.
+        has_hook_overlay = hook_png_path is not None and hook_overlay_spec is not None
+        if has_hook_overlay:
+            cmd_main += ["-i", str(hook_png_path)]
+        trending_idx = 2 if has_hook_overlay else 1
+
         if trending_path is not None:
-            # Trending track as 2nd input, looped to match main duration.
+            # Trending track as last input, looped to match main duration.
             cmd_main += ["-stream_loop", "-1", "-i", str(trending_path)]
 
             # Build one filter_complex that runs the video filter chain AND
@@ -630,7 +856,7 @@ def build_trim_render_pipeline(
                 # sidechaincompress ducks [bg] whenever speech is present.
                 aud_graph = (
                     f"[0:a]atempo=1.02[speech];"
-                    f"[1:a]volume={vol:.3f}[bg];"
+                    f"[{trending_idx}:a]volume={vol:.3f}[bg];"
                     f"[bg][speech]sidechaincompress="
                     f"threshold=0.05:ratio=6:attack=20:release=300[bgduck];"
                     f"[speech][bgduck]amix=inputs=2:duration=first:"
@@ -639,17 +865,37 @@ def build_trim_render_pipeline(
             else:
                 aud_graph = (
                     f"[0:a]atempo=1.02[speech];"
-                    f"[1:a]volume={vol:.3f}[bg];"
+                    f"[{trending_idx}:a]volume={vol:.3f}[bg];"
                     f"[speech][bg]amix=inputs=2:duration=first:"
                     f"dropout_transition=50:normalize=0[aout]"
                 )
 
-            vc = (f"[0:v]{vfilters}[vout];" if vfilters else "") + aud_graph
+            # Video graph: main filters → (optional) hook overlay → [vout]
+            v_parts = []
+            if vfilters or has_hook_overlay:
+                base = f"[0:v]{vfilters}" if vfilters else "[0:v]copy"
+                if has_hook_overlay:
+                    v_parts.append(f"{base}[vbase];[vbase][1:v]{hook_overlay_spec[1]}[vout]")
+                else:
+                    v_parts.append(f"{base}[vout]")
+            vc = "".join(v_parts) + aud_graph
             cmd_main += ["-filter_complex", vc]
-            cmd_main += ["-map", "[vout]" if vfilters else "0:v"]
+            cmd_main += ["-map", "[vout]" if (vfilters or has_hook_overlay) else "0:v"]
+            cmd_main += ["-map", "[aout]"]
+        elif has_hook_overlay:
+            # Hook overlay but no trending audio — still need filter_complex
+            # because overlay needs the PNG as a 2nd input stream.
+            base = f"[0:v]{vfilters}" if vfilters else "[0:v]copy"
+            vc = (
+                f"{base}[vbase];"
+                f"[vbase][1:v]{hook_overlay_spec[1]}[vout];"
+                f"[0:a]atempo=1.02[aout]"
+            )
+            cmd_main += ["-filter_complex", vc]
+            cmd_main += ["-map", "[vout]"]
             cmd_main += ["-map", "[aout]"]
         else:
-            # No trending audio — original simple path.
+            # No hook overlay, no trending audio — original simple path.
             if vfilters:
                 cmd_main += ["-vf", vfilters]
             cmd_main += ["-af", "atempo=1.02"]

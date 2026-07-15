@@ -49,6 +49,7 @@ export default function ResultsPage() {
   const [busy, setBusy] = useState({})
   const [seoCache, setSeoCache] = useState({})
   const [toast, setToast] = useState(null)
+  const [sessionId, setSessionId] = useState(location.pathname.match(/studio\/([^/]+)\/results/)?.[1] || '')
 
   // Fetch from task status then session API if routeState is missing (page refresh)
   useEffect(() => {
@@ -62,8 +63,9 @@ export default function ResultsPage() {
         const taskResp = await fetch(`http://localhost:8000/api/status/${taskId}`)
         if (taskResp.ok) {
           const task = await taskResp.json()
-          const sessionId = task.session_id || taskId
-          const sessResp = await fetch(`http://localhost:8000/api/sessions/${sessionId}`)
+          const realSessionId = task.session_id || taskId
+          setSessionId(realSessionId)
+          const sessResp = await fetch(`http://localhost:8000/api/sessions/${realSessionId}`)
           if (sessResp.ok) {
             const data = await sessResp.json()
             if (data?.highlights?.length) {
@@ -82,8 +84,9 @@ export default function ResultsPage() {
         }
       } catch { /* fall through to session-only fetch */ }
 
-      // Fallback: taskId is a session ID
+      // Fallback: taskId is a session ID (e.g. from SessionBrowserPage navigation)
       try {
+        setSessionId(taskId)
         const sessResp = await fetch(`http://localhost:8000/api/sessions/${taskId}`)
         if (sessResp.ok) {
           const data = await sessResp.json()
@@ -135,13 +138,23 @@ export default function ResultsPage() {
   function handlePlay(clip) { console.log('[Play] Opening:', clip.title) }
   function handleOpenFolder(clip) { console.log('[Folder] Opening:', clip.folder) }
 
+  const [seoPlatform, setSeoPlatform] = useState('youtube')
+
   async function handleSEOGenerate(clip) {
     const key = `seo_${clip.id}`
     if (busy[key]) return null
     setBusy((prev) => ({ ...prev, [key]: true }))
     try {
       const { data } = await api.generateSEO({
-        clip_data: { title: clip.title, hook_text: clip.hook_text, transcript_text: '' },
+        clip_data: {
+          title: clip.title,
+          hook_text: clip.hook_text,
+          transcript_text: clip.transcript_text || '',
+        },
+        session_id: sessionId,
+        clip_id: clip.id,
+        platform: seoPlatform,
+        research_tags: false,
       })
       setSeoCache((prev) => ({ ...prev, [clip.id]: data.seo }))
       showToast('SEO generated', 'success')
@@ -151,6 +164,47 @@ export default function ResultsPage() {
       return null
     } finally {
       setBusy((prev) => ({ ...prev, [key]: false }))
+    }
+  }
+
+  async function handleTrendingTags(clip) {
+    const key = `trending_${clip.id}`
+    if (busy[key]) return null
+    setBusy((prev) => ({ ...prev, [key]: true }))
+    try {
+      const { data } = await api.researchHashtags({
+        clip_title: clip.title || 'Untitled',
+        hook_text: clip.hook_text || '',
+        transcript_text: clip.transcript_text || '',
+        platform: seoPlatform,
+        max_tags: 15,
+      })
+      showToast(`${data.total} trending tags found`, 'success')
+      return data.hashtags
+    } catch (err) {
+      showToast(err.response?.data?.detail || err.message || 'Trending research failed', 'error')
+      return null
+    } finally {
+      setBusy((prev) => ({ ...prev, [key]: false }))
+    }
+  }
+
+  async function handleSEOSave(clip, seoData) {
+    if (!sessionId || !clip?.id) {
+      showToast('Missing session or clip info for save', 'error')
+      return false
+    }
+    try {
+      await api.saveSEO(sessionId, clip.id, {
+        youtube_title: seoData.title || '',
+        youtube_description: seoData.description || '',
+        youtube_tags: (seoData.tags || '').split(',').map(t => t.trim()).filter(Boolean),
+      })
+      showToast('SEO saved to clip', 'success')
+      return true
+    } catch (err) {
+      showToast(err.response?.data?.detail || err.message || 'Save failed', 'error')
+      return false
     }
   }
 
@@ -255,7 +309,16 @@ export default function ResultsPage() {
         </div>
       </footer>
 
-      <SEOMetadataModal isOpen={modalType === 'seo'} onClose={closeModal} clip={modalClip} existingSEO={seoCache[modalClip?.id]} onSEOGenerate={() => handleSEOGenerate(modalClip)} />
+      <SEOMetadataModal
+        isOpen={modalType === 'seo'} onClose={closeModal}
+        clip={modalClip}
+        existingSEO={seoCache[modalClip?.id]}
+        onSEOGenerate={() => handleSEOGenerate(modalClip)}
+        onTrendingTags={() => handleTrendingTags(modalClip)}
+        onSave={(seoData) => handleSEOSave(modalClip, seoData)}
+        platform={seoPlatform}
+        onPlatformChange={setSeoPlatform}
+      />
       <YouTubeUploadModal isOpen={modalType === 'yt'} onClose={closeModal} clip={modalClip} onUpload={handleUploadYT} uploading={isBusy('modal', 'yt')} />
       <TikTokUploadModal isOpen={modalType === 'tiktok'} onClose={closeModal} clip={modalClip} onUpload={handleUploadTikTok} uploading={isBusy('modal', 'tiktok')} />
       <CreditEditorModal isOpen={modalType === 'credit'} onClose={closeModal} clip={modalClip} onApply={handleCredit} applying={isBusy('modal', 'credit')} />

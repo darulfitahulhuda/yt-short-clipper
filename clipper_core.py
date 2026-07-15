@@ -112,12 +112,11 @@ class AutoClipperCore:
         hook_style_settings: dict = None,
         caption_style_settings: dict = None,
         export_both_versions: bool = False,
-        face_tracking_mode: str = "opencv",
+        face_tracking_mode: str = "mediapipe",
         mediapipe_settings: dict = None,
         ai_providers: dict = None,
         subtitle_language: str = "id",
         keyword_zoom_settings: dict = None,
-        keyword_highlight_settings: dict = None,
         log_callback=None,
         progress_callback=None,
         token_callback=None,
@@ -220,14 +219,6 @@ class AutoClipperCore:
         # Path to the session SRT (set by caller before process_clip) so the
         # portrait pass can detect keywords and build a zoom timeline.
         self.srt_path = None
-        # Caption keyword highlight: bold + colour emphasis/curiosity words in
-        # the burned subtitles (Opus-Clip-style auto keyword emphasis).
-        self.keyword_highlight_settings = keyword_highlight_settings or {
-            "enabled": True,
-            "bold": True,
-            "colour": "&H0000BFFF&",   # deep orange (BGR, ASS format)
-            "keywords": [],            # empty = reuse zoom keyword defaults
-        }
         self.log = log_callback or print
         self.set_progress = progress_callback or (lambda s, p: None)
         self.report_tokens = token_callback or (lambda gi, go, w, t: None)
@@ -706,7 +697,7 @@ Setiap object HARUS memiliki field berikut secara berurutan:
 4. "title" (string) → Maks 60 karakter, padat & click-worthy.
 5. "description" (string) → Maks 150 karakter, jelaskan kenapa viral.
 6. "virality_score" (integer) → 1–10 (HARUS ANGKA, BUKAN STRING. Nilai dengan rasional, jangan berikan skor tinggi untuk semua klip).
-7. "hook_text" (string) → MAKSIMAL 60 KARAKTER (1-2 kalimat pendek). Bahasa casual, WAJIB menyebut NAMA ORANG yang berbicara.
+7. "hook_text" (string) → MAKSIMAL 60 KARAKTER (1-2 kalimat pendek). Bahasa casual.
 
 DILARANG menambah field lain di luar 7 list ini.
 
@@ -2716,11 +2707,11 @@ Transcript:
             pan_segments: Optional pre-computed crop positions
                           [{"start": float, "end": float, "posX": float}, ...]
         """
-        
+
         # Check cancel before starting
         if self.is_cancelled():
             return
-        
+
         # Create output folder with unique timestamp per clip
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{index:02d}"
         clip_dir = self.output_dir / timestamp
@@ -3068,6 +3059,7 @@ Transcript:
 
         # Save metadata
         metadata = {
+            "id": highlight.get("id", clip_dir.name),
             "title": title,
             "hook_text": highlight.get("hook_text", title),
             "start_time": start_time,
@@ -3117,31 +3109,34 @@ Transcript:
         crop_h = orig_h
         out_w, out_h = 1080, 1920
         
-        # Face detector
-        face_cascade = cv2.CascadeClassifier(
-            cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-        )
-        
-        # First pass: analyze frames
-        crop_positions = []
-        current_target = orig_w / 2
-        
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(gray, 1.1, 5, minSize=(50, 50))
-            
-            if len(faces) > 0:
-                # Find largest face
-                largest = max(faces, key=lambda f: f[2] * f[3])
-                current_target = largest[0] + largest[2] / 2
-            
-            crop_x = int(current_target - crop_w / 2)
-            crop_x = max(0, min(crop_x, orig_w - crop_w))
-            crop_positions.append(crop_x)
+        # Face detector — resolve bundled XML first (OpenCV 5 drops haarcascades)
+        cascade_path = self._resolve_haarcascade()
+        if cascade_path is None:
+            self.log("  ⚠ Haar cascade XML not found. Using center-crop fallback (no face tracking).")
+            crop_positions = [int(orig_w / 2 - crop_w / 2)] * total_frames if total_frames else [int(orig_w / 2 - crop_w / 2)]
+        else:
+            face_cascade = cv2.CascadeClassifier(cascade_path)
+
+            # First pass: analyze frames
+            crop_positions = []
+            current_target = orig_w / 2
+
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_cascade.detectMultiScale(gray, 1.1, 5, minSize=(50, 50))
+
+                if len(faces) > 0:
+                    # Find largest face
+                    largest = max(faces, key=lambda f: f[2] * f[3])
+                    current_target = largest[0] + largest[2] / 2
+
+                crop_x = int(current_target - crop_w / 2)
+                crop_x = max(0, min(crop_x, orig_w - crop_w))
+                crop_positions.append(crop_x)
         
         # Stabilize positions
         crop_positions = self.stabilize_positions(crop_positions)
@@ -3982,16 +3977,6 @@ Transcript:
                 chunk_size = int(cs["chunk_size"])
                 tpl = dict(tpl)
                 tpl["chunk_size"] = chunk_size
-            # Inject emphasis-highlight config into the template copy so
-            # build_event_text can bold/colour keywords.
-            kh = self.keyword_highlight_settings or {}
-            if kh.get("enabled") and tpl is not None:
-                tpl = dict(tpl)  # work on a copy
-                tpl["emphasis"] = {
-                    "enabled": True,
-                    "bold": kh.get("bold", True),
-                    "colour": kh.get("colour", "&H0000BFFF&"),
-                }
             ass_content = render_ass_header(tpl)
         except Exception:
             # Fallback to original hardcoded style if the module is unavailable
@@ -4015,11 +4000,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         events = []
 
-        # Resolve the emphasis keyword set. Caller may pass it directly;
-        # otherwise fall back to the zoom keywords (shared emphasis vocabulary).
-        if emphasis_words is None and (self.keyword_highlight_settings or {}).get("enabled"):
-            emphasis_words = self._get_keyword_set()
-        
         # Check if we have word-level timestamps
         if hasattr(transcript, 'words') and transcript.words:
             words = transcript.words
@@ -4216,16 +4196,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ]
 
     def _get_keyword_set(self) -> set:
-        """Resolve the active keyword set (custom config overrides defaults).
-
-        Checks the caption-highlight keywords first, then the zoom keywords,
-        and finally the built-in emphasis defaults. The two features share a
-        vocabulary so a single list configures both.
-        """
+        """Resolve the active keyword set (custom config overrides defaults)."""
         custom = []
-        for src in (self.keyword_highlight_settings, self.keyword_zoom_settings):
-            if src:
-                custom.extend(src.get("keywords") or [])
+        src = self.keyword_zoom_settings
+        if src:
+            custom.extend(src.get("keywords") or [])
         words = [w.strip().lower() for w in custom if w and w.strip()]
         return set(words) if words else set(self._KEYWORD_ZOOM_DEFAULTS)
 
@@ -4464,6 +4439,27 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         center_x = crop_x + crop_w / 2.0
         return (center_x / orig_w) * 100.0
 
+    @staticmethod
+    def _resolve_haarcascade() -> str | None:
+        """Resolve the haarcascade XML file.
+
+        OpenCV 5 pip wheel no longer ships ``cv2.data`` XML files. This method
+        checks bundled locations first, then falls back to ``cv2.data``.
+        """
+        import os
+        base = os.path.dirname(__file__)
+        candidates = [
+            # 1. Bundled in project root
+            os.path.join(base, "backend", "_models", "haarcascade_frontalface_default.xml"),
+            os.path.join(base, "_models", "haarcascade_frontalface_default.xml"),
+            # 2. OpenCV data (works for OpenCV 4, fails silently for 5)
+            os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"),
+        ]
+        for p in candidates:
+            if os.path.exists(os.path.normpath(p)):
+                return os.path.normpath(p)
+        return None
+
     def convert_to_portrait_with_progress(self, input_path: str, output_path: str, progress_callback, keyword_zoom_levels=None, zoom_highlight=None, pan_segments: list = None):
         """Convert landscape to 9:16 portrait with speaker tracking and progress (router method)
 
@@ -4549,59 +4545,63 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         crop_h = orig_h
         out_w, out_h = 1080, 1920
         
-        # Face detector
-        face_cascade = cv2.CascadeClassifier(
-            cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-        )
-        
-        # First pass: analyze frames (0-40%)
-        print("[DEBUG] Pass 1: Analyzing frames...")
-        sys.stdout.flush()
-        
-        crop_positions = []
-        face_y_positions = []  # tracked face center Y (for keyword-zoom centering)
-        current_target = orig_w / 2
-        current_face_y = 0.0
-        frame_count = 0
-        last_log_time = 0
-        import time
-        
-        while True:
-            # Check for cancellation
-            if self.is_cancelled():
-                cap.release()
-                raise Exception("Cancelled by user")
-            
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(gray, 1.1, 5, minSize=(50, 50))
-            
-            if len(faces) > 0:
-                # Find largest face
-                largest = max(faces, key=lambda f: f[2] * f[3])
-                current_target = largest[0] + largest[2] / 2
-                current_face_y = largest[1] + largest[3] / 2
-            
-            crop_x = int(current_target - crop_w / 2)
-            crop_x = max(0, min(crop_x, orig_w - crop_w))
-            crop_positions.append(crop_x)
-            face_y_positions.append(current_face_y)
-            
-            frame_count += 1
-            
-            # Update progress more frequently with time-based logging
-            current_time = time.time()
-            if frame_count % 30 == 0 or (current_time - last_log_time) > 2:  # Every 30 frames or 2 seconds
-                progress = (frame_count / total_frames) * 0.4  # 0-40%
-                print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% ({frame_count}/{total_frames} frames)")
-                sys.stdout.flush()
-                progress_callback(progress)
-                last_log_time = current_time
-        
-        print(f"[DEBUG] Analyzed {frame_count} frames")
+        # Face detector — resolve bundled XML first (OpenCV 5 drops haarcascades)
+        cascade_path = self._resolve_haarcascade()
+        if cascade_path is None:
+            self.log("  ⚠ Haar cascade XML not found. Using center-crop fallback (no face tracking).")
+            crop_positions = [int(orig_w / 2 - crop_w / 2)] * total_frames if total_frames else [int(orig_w / 2 - crop_w / 2)]
+            face_y_positions = [0.0] * len(crop_positions)
+        else:
+            face_cascade = cv2.CascadeClassifier(cascade_path)
+
+            # First pass: analyze frames (0-40%)
+            print("[DEBUG] Pass 1: Analyzing frames...")
+            sys.stdout.flush()
+
+            crop_positions = []
+            face_y_positions = []  # tracked face center Y (for keyword-zoom centering)
+            current_target = orig_w / 2
+            current_face_y = 0.0
+            frame_count = 0
+            last_log_time = 0
+            import time
+
+            while True:
+                # Check for cancellation
+                if self.is_cancelled():
+                    cap.release()
+                    raise Exception("Cancelled by user")
+
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_cascade.detectMultiScale(gray, 1.1, 5, minSize=(50, 50))
+
+                if len(faces) > 0:
+                    # Find largest face
+                    largest = max(faces, key=lambda f: f[2] * f[3])
+                    current_target = largest[0] + largest[2] / 2
+                    current_face_y = largest[1] + largest[3] / 2
+
+                crop_x = int(current_target - crop_w / 2)
+                crop_x = max(0, min(crop_x, orig_w - crop_w))
+                crop_positions.append(crop_x)
+                face_y_positions.append(current_face_y)
+
+                frame_count += 1
+
+                # Update progress more frequently with time-based logging
+                current_time = time.time()
+                if frame_count % 30 == 0 or (current_time - last_log_time) > 2:  # Every 30 frames or 2 seconds
+                    progress = (frame_count / total_frames) * 0.4  # 0-40%
+                    print(f"[DEBUG] Pass 1 progress: {progress*100:.1f}% ({frame_count}/{total_frames} frames)")
+                    sys.stdout.flush()
+                    progress_callback(progress)
+                    last_log_time = current_time
+
+        print(f"[DEBUG] Analyzed {frame_count if cascade_path else 0} frames")
         
         # Stabilize positions
         crop_positions = self.stabilize_positions(crop_positions)
@@ -6155,12 +6155,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             except Exception as e:
                 self.log(f"  Warning: Could not read session data for channel name: {e}")
         
+        # Build a lookup of saved pan_segments from session_data.json so
+        # autoframe results (which only persist to session) are forwarded to
+        # process_clip instead of being silently dropped.
+        saved_pan_map = {}
+        for h in (saved_session.get("highlights") or []):
+            hid = h.get("id")
+            ps = h.get("pan_segments")
+            if hid and ps:
+                saved_pan_map[hid] = ps
+
         # Process each selected clip
         total_clips = len(selected_highlights)
         for i, highlight in enumerate(selected_highlights, 1):
             if self.is_cancelled():
                 return
-            
+
             # Validate required fields
             st = highlight.get("start_time")
             et = highlight.get("end_time")
@@ -6215,13 +6225,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             try:
                 # Extract pre-computed transcript & pan_segments from highlight
                 # if available (from autoframe / manual edit pass).
-                # Prefer speaker_segments (MediaPipe active-speaker) over
-                # pan_segments (simple face tracker) when both exist.
+                # Priority: 1. request body  2. session_data.json (autoframe result)
+                #           3. speaker_segments (MediaPipe)
                 tx_data = highlight.get("transcript")  # list of {start,end,text}
                 pan_data = highlight.get("pan_segments")  # list of {start,end,posX}
                 spk_data = highlight.get("speaker_segments")
-                if spk_data and len(spk_data) > 0:
-                    pan_data = spk_data  # MediaPipe result wins over face tracker
+
+                # Merge saved pan_segments from session_data.json when request body
+                # doesn't carry its own (the frontend doesn't send pan_segments in
+                # the process-selected payload).
+                hid = highlight.get("id")
+                if (not pan_data or len(pan_data) == 0) and hid:
+                    saved_ps = saved_pan_map.get(hid)
+                    if saved_ps:
+                        pan_data = saved_ps
+                        self.log(f"  ✓ Loaded pan_segments from session for clip {hid}")
+
+                if pan_data and len(pan_data) > 0:
+                    pass  # pan_segments wins (manual adjustment or auto-zoom)
+                elif spk_data and len(spk_data) > 0:
+                    pan_data = spk_data  # MediaPipe fallback
 
                 # Pass pre_cut=True since we downloaded the section already
                 self.process_clip(video_path, highlight, i, total_clips,

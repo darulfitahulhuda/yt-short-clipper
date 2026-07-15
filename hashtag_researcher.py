@@ -165,7 +165,7 @@ class HashtagResearcher:
         prompt = (
             f"Kamu ahli social media growth untuk {platform}. Berdasarkan clip di bawah, "
             f"berikan 8 hashtag yang RELEVAN dan punya potensi trending (campuran broad & niche). "
-            f"Hanya kata kunci tanpa tanda #. Return HANYA JSON array of string.\n\n"
+            f"Hanya kata kunci dengan tanda #. Return HANYA JSON array of string.\n\n"
             f"Judul: {clip_title}\nHook: {hook_text}\nTranskrip: {snippet}"
         )
 

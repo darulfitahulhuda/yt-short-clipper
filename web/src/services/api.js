@@ -166,6 +166,11 @@ const api = {
   researchHashtags(payload) {
     return client.post('/api/hashtag/research', payload)
   },
+
+  /** Save SEO metadata to clip's data.json */
+  saveSEO(sessionId, clipId, payload) {
+    return client.post(`/api/sessions/${sessionId}/clips/${clipId}/seo`, payload)
+  },
 }
 
 export default api

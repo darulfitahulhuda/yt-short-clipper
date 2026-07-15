@@ -181,7 +181,7 @@ function HookPreview({
           top: localPos.y,
           transform: 'translate(-50%, -50%)',
           width: 'max-content',
-          maxWidth: '90%',
+          maxWidth: '70%',
           cursor: active ? 'grabbing' : 'grab',
         }}
         onMouseDown={onMouseDown}

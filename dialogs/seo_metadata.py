@@ -236,7 +236,7 @@ class SEOMetadataDialog(ctk.CTkToplevel):
 
         def do_generate():
             try:
-                from youtube_uploader import generate_seo_metadata
+                from backend.seo_utils import generate_seo_metadata
                 metadata = generate_seo_metadata(
                     self.yt_client,
                     clip.get("title", "Untitled"),

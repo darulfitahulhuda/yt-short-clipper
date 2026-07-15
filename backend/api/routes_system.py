@@ -76,7 +76,7 @@ def get_settings():
             "caption_style": {},
             "keyword_highlight": {},
             "mediapipe_settings": {},
-            "face_tracking_mode": "opencv",
+            "face_tracking_mode": "mediapipe",
             "output_dir": "output",
             "temperature": 1.0,
             "system_prompt": "",

@@ -1278,7 +1278,7 @@ class YTShortClipperApp(ctk.CTk):
             hook_style_settings = self.config.get("hook_style", {})
             
             # Get face tracking mode from config (set in settings page)
-            face_tracking_mode = self.config.get("face_tracking_mode", "opencv")
+            face_tracking_mode = self.config.get("face_tracking_mode", "mediapipe")
             
             mediapipe_settings = self.config.get("mediapipe_settings", {
                 "lip_activity_threshold": 0.15,
@@ -1804,7 +1804,7 @@ class YTShortClipperApp(ctk.CTk):
             watermark_settings = self.config.get("watermark", {"enabled": False})
             credit_watermark_settings = self.config.get("credit_watermark", {"enabled": False})
             hook_style_settings = self.config.get("hook_style", {})
-            face_tracking_mode = self.config.get("face_tracking_mode", "opencv")
+            face_tracking_mode = self.config.get("face_tracking_mode", "mediapipe")
             mediapipe_settings = self.config.get("mediapipe_settings", {
                 "lip_activity_threshold": 0.15,
                 "switch_threshold": 0.3,
@@ -1976,7 +1976,7 @@ class YTShortClipperApp(ctk.CTk):
             watermark_settings = self.config.get("watermark", {"enabled": False})
             credit_watermark_settings = self.config.get("credit_watermark", {"enabled": False})
             hook_style_settings = self.config.get("hook_style", {})
-            face_tracking_mode = self.config.get("face_tracking_mode", "opencv")
+            face_tracking_mode = self.config.get("face_tracking_mode", "mediapipe")
             mediapipe_settings = self.config.get("mediapipe_settings", {
                 "lip_activity_threshold": 0.15,
                 "switch_threshold": 0.3,
@@ -2472,7 +2472,7 @@ class YTShortClipperApp(ctk.CTk):
         import threading
         def worker():
             try:
-                from youtube_uploader import generate_seo_metadata
+                from backend.seo_utils import generate_seo_metadata
                 with open(data_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 title = data.get("title", "Untitled")
@@ -2546,7 +2546,7 @@ class YTShortClipperApp(ctk.CTk):
 
         def worker():
             try:
-                from youtube_uploader import generate_seo_metadata
+                from backend.seo_utils import generate_seo_metadata
                 from hashtag_researcher import HashtagResearcher
 
                 researcher = HashtagResearcher(

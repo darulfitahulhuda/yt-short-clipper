@@ -108,3 +108,13 @@ http://localhost:8000/api/highlights/process-selected
     "add_captions": true,
     "add_hook": true
 }
+
+Bocor! Bavy Akui Erica Lebih Enak Jadi Temen 👀💔
+
+
+
+
+
+
+DISCEKIK BODYGUARD ARTIS PAS LAGI FOTO?! 😱📸 Brutal!
+

@@ -35,6 +35,7 @@ from schemas.requests import (
     SEORequest,
     SEOBatchRequest,
     SEODataItem,
+    SEOSaveRequest,
     BatchProcessRequest,
     BatchProcessItem,
     BRollInjectRequest,
@@ -153,12 +154,11 @@ def _build_core(task_id: str, ai_providers: dict | None = None,
         temperature=float(os.getenv("TEMPERATURE", "1.0")),
         ai_providers=merged_providers,
         subtitle_language=subtitle_language,
-        face_tracking_mode=cfg.get("face_tracking_mode", "opencv"),
+        face_tracking_mode=cfg.get("face_tracking_mode", "mediapipe"),
         watermark_settings=cfg.get("watermark", {"enabled": False}),
         credit_watermark_settings=cfg.get("credit_watermark", {"enabled": False}),
         hook_style_settings=cfg.get("hook_style", {}),
         caption_style_settings=cfg.get("caption_style", {}),
-        keyword_highlight_settings=cfg.get("keyword_highlight", {}),
         mediapipe_settings=cfg.get("mediapipe_settings", {}),
         export_both_versions=cfg.get("export_both_versions", False),
         log_callback=log_cb,
@@ -916,10 +916,9 @@ def highlights_find(req: HighlightFindRequest):
                 saved_srt = str(srt_candidate)
 
         final_highlights = []
-        for rk, h in enumerate(highlights[:req.num_clips], start=1):
+        for h in highlights[:req.num_clips]:
             if not h.get("id"):
                 h["id"] = uuid.uuid4().hex[:8]
-            h["rank"] = rk
             try:
                 st = _ts_to_sec(h.get("start_time", "00:00:00,000"))
                 et = _ts_to_sec(h.get("end_time", "00:00:10,000"))
@@ -942,6 +941,21 @@ def highlights_find(req: HighlightFindRequest):
                     },
                 }
             final_highlights.append(h)
+
+        # Rank by virality_score descending (best first), not chronological
+        try:
+            from viral_scorer import ViralScorer, annotate_all
+            scorer = ViralScorer(
+                ideal_duration=45.0,
+                log_callback=lambda msg: None,
+            )
+            annotate_all(final_highlights, scorer)
+            final_highlights = scorer.rank_highlights(final_highlights, prefer_high_score=True)
+        except Exception:
+            # Fallback: sort by virality_score descending
+            final_highlights.sort(key=lambda h: h.get("virality_score", 5), reverse=True)
+            for i, h in enumerate(final_highlights, 1):
+                h["rank"] = i
 
         session_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_channel = re.sub(r'[^a-zA-Z0-9_-]', '_', (channel_name or ""))[:40]
@@ -1080,9 +1094,39 @@ def _run_find_highlights(task_id: str, req: HighlightFindRequest):
         if raw.startswith("```"):
             raw = re.sub(r"```json?\n?", "", raw)
             raw = re.sub(r"```\n?", "", raw)
-        highlights = json.loads(raw) if raw.startswith("{") or raw.startswith("[") else {"highlights": []}
-        if isinstance(highlights, dict):
-            highlights = highlights.get("highlights", highlights.get("clips", []))
+
+        # Robust JSON extraction — LLM may return malformed JSON.
+        highlights = []
+        try:
+            parsed = json.loads(raw) if raw.startswith("{") or raw.startswith("[") else {"highlights": []}
+        except json.JSONDecodeError:
+            logger.warning("LLM returned malformed JSON, attempting extraction...")
+            try:
+                depth = 0
+                start = max(raw.find("["), raw.find("{"))
+                if start < 0:
+                    raise ValueError("No JSON start found")
+                for i, ch in enumerate(raw[start:], start):
+                    if ch in ("[", "{"):
+                        depth += 1
+                    elif ch in ("]", "}"):
+                        depth -= 1
+                        if depth == 0:
+                            snippet = raw[start:i + 1]
+                            parsed = json.loads(snippet)
+                            break
+                else:
+                    raise ValueError("Unmatched brackets")
+            except Exception:
+                logger.warning("Salvage failed, returning empty highlights")
+                parsed = {"highlights": []}
+
+        if isinstance(parsed, list):
+            highlights = parsed
+        elif isinstance(parsed, dict):
+            highlights = parsed.get("highlights", parsed.get("clips", []))
+        else:
+            highlights = []
 
         update_task(task_id, message="Saving session...", progress=0.9)
         session_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1102,10 +1146,9 @@ def _run_find_highlights(task_id: str, req: HighlightFindRequest):
                 pass
 
         final_highlights = []
-        for rank, h in enumerate(highlights[:req.num_clips], start=1):
+        for h in highlights[:req.num_clips]:
             if not h.get("id"):
                 h["id"] = uuid.uuid4().hex[:8]
-            h["rank"] = rank
             try:
                 st = _ts_to_sec(h.get("start_time", "00:00:00,000"))
                 et = _ts_to_sec(h.get("end_time", "00:00:10,000"))
@@ -1128,6 +1171,21 @@ def _run_find_highlights(task_id: str, req: HighlightFindRequest):
                 }
             final_highlights.append(h)
 
+        # Rank by virality_score descending (best first), not chronological
+        try:
+            from viral_scorer import ViralScorer, annotate_all
+            scorer = ViralScorer(
+                ideal_duration=45.0,
+                log_callback=lambda msg: None,
+            )
+            annotate_all(final_highlights, scorer)
+            final_highlights = scorer.rank_highlights(final_highlights, prefer_high_score=True)
+        except Exception:
+            # Fallback: sort by virality_score descending
+            final_highlights.sort(key=lambda h: h.get("virality_score", 5), reverse=True)
+            for i, h in enumerate(final_highlights, 1):
+                h["rank"] = i
+
         session_data = {
             "url": req.url, "status": "highlights_found",
             "session_dir": str(session_dir),
@@ -1139,7 +1197,7 @@ def _run_find_highlights(task_id: str, req: HighlightFindRequest):
         session_file = session_dir / "session_data.json"
         session_file.write_text(json.dumps(session_data, indent=2, ensure_ascii=False), encoding="utf-8")
         update_task(task_id, status="done", progress=1.0, message="Highlights found!",
-                    highlights=highlights[:req.num_clips], session_id=folder_name,
+                    highlights=final_highlights, session_id=folder_name,
                     session_dir=str(session_dir), url=req.url,
                     num_clips=req.num_clips, subtitle_language=req.subtitle_language)
     except Exception as e:
@@ -1183,8 +1241,91 @@ def _run_highlight_processing(task_id: str, req: HighlightProcessRequest):
         core.cleanup()
         update_task(task_id, status="done", progress=1.0, message="All clips created",
                      session_id=session_dir.name if session_dir else "")
+
+        # ── Auto-SEO after processing (matches desktop _maybe_auto_generate_seo) ──
+        seo_config = read_config().get("auto_seo", {})
+        if seo_config.get("enabled", False):
+            _auto_generate_seo_for_session(session_dir, task_id)
     except Exception as e:
         update_task(task_id, status="error", error=str(e), message=f"Failed: {e}")
+
+
+def _auto_generate_seo_for_session(session_dir: Path, task_id: str):
+    """Auto-generate SEO metadata for all clips in session (matches desktop)."""
+    clips_dir = session_dir / "clips"
+    if not clips_dir.exists():
+        return
+
+    # Collect clips with data.json + master.mp4
+    clip_folders = []
+    for d in sorted(d for d in clips_dir.iterdir() if d.is_dir()):
+        data_file = d / "data.json"
+        # Find master.mp4 (possibly nested in timestamp subdir)
+        master = d / "master.mp4"
+        if not master.exists():
+            subs = sorted(
+                [s for s in d.iterdir() if s.is_dir() and (s / "master.mp4").exists()],
+                reverse=True,
+            )
+            if subs:
+                master = subs[0] / "master.mp4"
+        if data_file.exists() and master.exists():
+            clip_folders.append(d)
+
+    if not clip_folders:
+        return
+
+    cfg = read_config()
+    seo_config = cfg.get("auto_seo", {})
+    ap = cfg.get("ai_providers", {})
+    yt = ap.get("youtube_title_maker", {})
+    if not yt.get("api_key"):
+        yt = ap.get("highlight_finder", {})
+
+    from openai import OpenAI
+    client = OpenAI(
+        api_key=yt.get("api_key", "") or "dummy",
+        base_url=yt.get("base_url", "https://api.openai.com/v1"),
+    )
+    model = yt.get("model", "gpt-4.1")
+    temperature = cfg.get("temperature", 1.0)
+    research_tags = seo_config.get("research_trending_tags", True)
+    max_tags = seo_config.get("max_tags", 12)
+
+    from seo_utils import generate_seo_enriched
+
+    def worker():
+        for folder in clip_folders:
+            try:
+                with open(folder / "data.json", "r", encoding="utf-8") as f:
+                    data = json.load(f)
+
+                title = data.get("title", "Untitled")
+                hook = data.get("hook_text", title)
+                transcript = data.get("transcript_text", "")
+
+                # Generate both YouTube + Facebook (matches desktop _generate_card_seo)
+                yt_seo = generate_seo_enriched(
+                    client, title, hook, transcript, model, temperature,
+                    platform="youtube", research_tags=research_tags, max_tags=max_tags,
+                )
+                fb_seo = generate_seo_enriched(
+                    client, title, hook, transcript, model, temperature,
+                    platform="facebook", research_tags=research_tags, max_tags=max_tags,
+                )
+
+                data["youtube_title"] = yt_seo.get("title", title)
+                data["youtube_description"] = yt_seo.get("description", "")
+                data["youtube_tags"] = yt_seo.get("tags", [])
+                data["facebook_title"] = fb_seo.get("title", title)
+                data["facebook_description"] = fb_seo.get("description", "")
+
+                with open(folder / "data.json", "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                logger.warning("Auto-SEO failed for %s: %s", folder.name, e)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 @router.post("/api/highlights/downloaded")
@@ -1393,16 +1534,53 @@ def contact_submit(req: ContactFormRequest):
 def seo_generate(req: SEORequest):
     cfg = read_config()
     ap = cfg.get("ai_providers", {})
-    hp = ap.get("highlight_finder", {})
+    yt = ap.get("youtube_title_maker", {})
+    # Use youtube_title_maker if configured, else fallback to highlight_finder
+    if not yt.get("api_key"):
+        yt = ap.get("highlight_finder", {})
     from openai import OpenAI
-    client = OpenAI(api_key=hp.get("api_key", "") or "dummy",
-                    base_url=hp.get("base_url", "https://api.openai.com/v1"))
-    from seo_utils import generate_seo_metadata
-    metadata = generate_seo_metadata(
+    client = OpenAI(api_key=yt.get("api_key", "") or "dummy",
+                    base_url=yt.get("base_url", "https://api.openai.com/v1"))
+    from seo_utils import generate_seo_enriched
+
+    # Load transcript from disk if frontend didn't provide one
+    transcript_text = req.clip_data.transcript_text or ""
+    if not transcript_text and req.session_id and req.clip_id:
+        session_dir = get_output_dir() / "sessions" / req.session_id
+        clip_folder = session_dir / "clips" / req.clip_id
+        data_file = clip_folder / "data.json"
+        if not clip_folder.exists():
+            # Try find clip by id in any subfolder
+            clips_dir = session_dir / "clips"
+            if clips_dir.exists():
+                for sub in sorted(clips_dir.iterdir(), reverse=True):
+                    df = sub / "data.json"
+                    if df.exists():
+                        try:
+                            d = json.loads(df.read_text(encoding="utf-8"))
+                            if d.get("id", sub.name) == req.clip_id:
+                                clip_folder = sub
+                                data_file = df
+                                break
+                        except Exception:
+                            pass
+        if data_file.exists():
+            try:
+                d = json.loads(data_file.read_text(encoding="utf-8"))
+                transcript_text = d.get("transcript_text", "") or transcript_text
+            except Exception:
+                pass
+
+    metadata = generate_seo_enriched(
         client=client,
         clip_title=req.clip_data.title or "Untitled",
         hook_text=req.clip_data.hook_text or req.clip_data.title or "",
-        model=req.model, temperature=req.temperature,
+        transcript_text=transcript_text,
+        model=yt.get("model") or req.model or "gpt-4.1",
+        temperature=req.temperature,
+        platform=req.platform,
+        research_tags=req.research_tags,
+        max_tags=req.max_tags,
     )
     return {"clip": req.clip_data.model_dump(), "seo": metadata}
 
@@ -1411,20 +1589,69 @@ def seo_generate(req: SEORequest):
 def seo_generate_batch(req: SEOBatchRequest):
     cfg = read_config()
     ap = cfg.get("ai_providers", {})
-    hp = ap.get("highlight_finder", {})
+    yt = ap.get("youtube_title_maker", {})
+    if not yt.get("api_key"):
+        yt = ap.get("highlight_finder", {})
     from openai import OpenAI
-    client = OpenAI(api_key=hp.get("api_key", "") or "dummy",
-                    base_url=hp.get("base_url", "https://api.openai.com/v1"))
-    from seo_utils import generate_seo_metadata
+    client = OpenAI(api_key=yt.get("api_key", "") or "dummy",
+                    base_url=yt.get("base_url", "https://api.openai.com/v1"))
+    from seo_utils import generate_seo_enriched
     results = []
     for clip in req.clips:
-        meta = generate_seo_metadata(
+        meta = generate_seo_enriched(
             client=client, clip_title=clip.title or "Untitled",
             hook_text=clip.hook_text or clip.title or "",
-            model=req.model, temperature=req.temperature,
+            transcript_text=clip.transcript_text or "",
+            model=yt.get("model") or req.model or "gpt-4.1",
+            temperature=req.temperature,
+            platform=req.platform,
+            research_tags=req.research_tags,
+            max_tags=req.max_tags,
         )
         results.append({"clip": clip.model_dump(), "seo": meta})
     return {"results": results}
+
+
+@router.post("/api/sessions/{session_id}/clips/{clip_id}/seo")
+def seo_save(session_id: str, clip_id: str, req: SEOSaveRequest):
+    """Persist SEO metadata to the clip's data.json (mirrors desktop seo_metadata.py)."""
+    session_dir = get_output_dir() / "sessions" / session_id
+    if not session_dir.exists():
+        raise HTTPException(404, f"Session {session_id} not found")
+
+    # Find clip folder – try clips/{clip_id} then any clips/* with matching id
+    clips_dir = session_dir / "clips"
+    clip_folder = clips_dir / clip_id
+    if not clip_folder.exists() and clips_dir.exists():
+        # Fallback: search subdirectories for one containing this clip_id in data.json
+        for sub in sorted(clips_dir.iterdir(), reverse=True):
+            df = sub / "data.json"
+            if df.exists():
+                try:
+                    d = json.loads(df.read_text(encoding="utf-8"))
+                    if d.get("id", sub.name) == clip_id:
+                        clip_folder = sub
+                        break
+                except Exception:
+                    pass
+
+    data_file = clip_folder / "data.json"
+    try:
+        if data_file.exists():
+            data = json.loads(data_file.read_text(encoding="utf-8"))
+        else:
+            data = {}
+    except Exception:
+        data = {}
+
+    data["youtube_title"] = req.youtube_title
+    data["youtube_description"] = req.youtube_description
+    data["youtube_tags"] = req.youtube_tags
+
+    clip_folder.mkdir(parents=True, exist_ok=True)
+    data_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {"status": "saved", "clip_id": clip_id, "session_id": session_id, "path": str(data_file)}
 
 
 # ── Voice hook ──
